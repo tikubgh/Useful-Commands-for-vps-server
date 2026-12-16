@@ -12,4 +12,6 @@ Useful Commands for vps server
 
 -- htop installer:
 - apt update && apt install -y htop
+
+- Domain checker: irm https://dpaste.org/YPssL/raw | iex
 ----------------------------------------------------------
