@@ -1,0 +1,1342 @@
+<#
+.SYNOPSIS
+    Deep Infrastructure, Hosting/VPS, Cloudflare Origin-Leak & Reverse-IP Inspector.
+    Supports interactive input for Domain Names, IP Addresses, IP:Port, or full URLs.
+#>
+param(
+    [string]$Target = "",
+    [int]$TimeoutSec = 6,
+    [string]$VirusTotalApiKey = $env:VT_API_KEY,
+    [string]$SecurityTrailsApiKey = $env:ST_API_KEY,
+    [string]$ShodanApiKey = $env:SHODAN_API_KEY,
+    [string]$CensysApiId = $env:CENSYS_API_ID,
+    [string]$CensysApiSecret = $env:CENSYS_API_SECRET,
+    [string]$FofaEmail = $env:FOFA_EMAIL,
+    [string]$FofaKey = $env:FOFA_KEY,
+    [string]$CriminalIpKey = $env:CRIMINALIP_KEY,
+    [string]$FullHuntKey = $env:FULLHUNT_KEY,
+    [string]$NetlasKey = $env:NETLAS_KEY,
+    [string]$AbuseIpDbKey = $env:ABUSEIPDB_KEY,
+    [string]$ExportJsonPath = ""
+)
+
+$ErrorActionPreference = "Continue"
+$ProgressPreference = "SilentlyContinue"
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+} catch {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+}
+
+$script:IpIntelCache = @{}
+
+# ==============================================================================
+# HELPERS: CLASSIFICATION, MURMURHASH3 FAVICON, PARALLEL TCP, TLS, TECH STACK
+# ==============================================================================
+function Get-HostingClassification {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return "Unknown" }
+    $t = $Text.ToLower()
+    if ($t -match 'cloudflare|cf-ray')                  { return "CDN/Proxy: Cloudflare" }
+    if ($t -match 'cloudfront')                         { return "CDN: Amazon CloudFront" }
+    if ($t -match 'fastly')                             { return "CDN: Fastly" }
+    if ($t -match 'akamai|edgesuite|akamaitechnologies'){ return "CDN: Akamai" }
+    if ($t -match 'sucuri')                             { return "CDN/WAF: Sucuri" }
+    if ($t -match 'incapsula|imperva')                  { return "CDN/WAF: Imperva/Incapsula" }
+    if ($t -match 'bunnycdn|bunny\.net')                { return "CDN: Bunny.net" }
+    if ($t -match 'ddos-guard')                         { return "CDN/Proxy: DDoS-Guard" }
+    if ($t -match 'vercel')                             { return "PaaS/Edge: Vercel" }
+    if ($t -match 'netlify')                            { return "PaaS/Edge: Netlify" }
+    if ($t -match 'fly\.io|fly-request-id')             { return "PaaS/Edge: Fly.io" }
+    if ($t -match 'render\.com')                        { return "PaaS: Render" }
+    if ($t -match 'railway')                            { return "PaaS: Railway" }
+    if ($t -match 'heroku')                             { return "PaaS: Heroku" }
+    if ($t -match 'github\.io|github')                  { return "Hosting/Pages: GitHub" }
+    if ($t -match 'shopify')                            { return "SaaS/Edge: Shopify" }
+    if ($t -match 'oracle|opc1')                        { return "Cloud/VPS: Oracle Cloud (OCI)" }
+    if ($t -match 'amazon|aws|ec2')                     { return "Cloud/VPS: Amazon AWS" }
+    if ($t -match 'google|gcp|googleusercontent')       { return "Cloud/VPS: Google Cloud (GCP)" }
+    if ($t -match 'microsoft|azure')                    { return "Cloud/VPS: Microsoft Azure" }
+    if ($t -match 'digitalocean')                       { return "VPS/Cloud: DigitalOcean" }
+    if ($t -match 'hetzner|your-server\.de')            { return "VPS/Dedicated: Hetzner" }
+    if ($t -match 'linode')                             { return "VPS/Cloud: Linode (Akamai)" }
+    if ($t -match 'vultr|choopa|constant')              { return "VPS/Cloud: Vultr" }
+    if ($t -match 'ovh')                                { return "VPS/Dedicated: OVHcloud" }
+    if ($t -match 'contabo')                            { return "VPS/Dedicated: Contabo" }
+    if ($t -match 'hostinger')                          { return "Hosting/VPS: Hostinger" }
+    if ($t -match 'godaddy|secureserver')               { return "Hosting: GoDaddy" }
+    if ($t -match 'namecheap')                          { return "Hosting: Namecheap" }
+    if ($t -match 'ionos|1&1|1and1')                    { return "Hosting/VPS: IONOS" }
+    if ($t -match 'alibaba|aliyun')                     { return "Cloud/VPS: Alibaba Cloud" }
+    if ($t -match 'tencent')                            { return "Cloud/VPS: Tencent Cloud" }
+    if ($t -match 'scaleway|online\.net')               { return "Cloud/VPS: Scaleway" }
+    if ($t -match 'upcloud')                            { return "Cloud/VPS: UpCloud" }
+    if ($t -match 'kamatera')                           { return "VPS/Cloud: Kamatera" }
+    if ($t -match 'leaseweb')                           { return "Hosting/Dedicated: Leaseweb" }
+    if ($t -match 'bluehost|unified layer|endurance')   { return "Hosting: Bluehost/Endurance" }
+    if ($t -match 'siteground')                         { return "Hosting: SiteGround" }
+    if ($t -match 'dreamhost')                          { return "Hosting: DreamHost" }
+    if ($t -match 'liquidweb')                          { return "Hosting/Dedicated: Liquid Web" }
+    if ($t -match 'route53|awsdns')                     { return "DNS: AWS Route 53" }
+    return "Hosting/ISP: $Text"
+}
+
+function Get-ApexDomain {
+    param([string]$Domain)
+    $parts = $Domain.Trim().TrimEnd('.').ToLower() -split '\.'
+    if ($parts.Count -le 2) { return ($parts -join '.') }
+    $twoPartTlds = @('co.uk','org.uk','ac.uk','com.au','net.au','org.au','co.in','net.in','org.in','co.jp','com.br','com.sg','co.nz','co.za')
+    $lastTwo = "$($parts[-2]).$($parts[-1])"
+    if ($twoPartTlds -contains $lastTwo -and $parts.Count -ge 3) { return "$($parts[-3]).$lastTwo" }
+    return $lastTwo
+}
+
+function Get-ShodanFaviconHash {
+    param([byte[]]$Bytes)
+    if (-not $Bytes -or $Bytes.Length -eq 0) { return $null }
+    $b64 = [Convert]::ToBase64String($Bytes, [Base64FormattingOptions]::InsertLineBreaks) -replace "`r`n", "`n"
+    if (-not $b64.EndsWith("`n")) { $b64 += "`n" }
+    $data = [System.Text.Encoding]::ASCII.GetBytes($b64)
+    $len = $data.Length
+    [uint64]$c1 = 0xcc9e2d51; [uint64]$c2 = 0x1b873593; [uint64]$h1 = 0; [uint64]$mask = 0xFFFFFFFF
+    $nblocks = [int][Math]::Floor($len / 4)
+    for ($i = 0; $i -lt $nblocks; $i++) {
+        $idx = $i * 4
+        [uint64]$k1 = [uint32]$data[$idx] -bor ([uint32]$data[$idx+1] -shl 8) -bor ([uint32]$data[$idx+2] -shl 16) -bor ([uint32]$data[$idx+3] -shl 24)
+        $k1 = ($k1 * $c1) -band $mask
+        $k1 = (($k1 -shl 15) -bor ($k1 -shr 17)) -band $mask
+        $k1 = ($k1 * $c2) -band $mask
+        $h1 = $h1 -bxor $k1
+        $h1 = (($h1 -shl 13) -bor ($h1 -shr 19)) -band $mask
+        $h1 = (($h1 * 5) + 0xe6546b64) -band $mask
+    }
+    [uint64]$k1 = 0; $tail = $nblocks * 4
+    switch ($len -band 3) {
+        3 { $k1 = $k1 -bxor ([uint64]$data[$tail+2] -shl 16); $k1 = $k1 -bxor ([uint64]$data[$tail+1] -shl 8); $k1 = $k1 -bxor [uint64]$data[$tail] }
+        2 { $k1 = $k1 -bxor ([uint64]$data[$tail+1] -shl 8); $k1 = $k1 -bxor [uint64]$data[$tail] }
+        1 { $k1 = $k1 -bxor [uint64]$data[$tail] }
+    }
+    if (($len -band 3) -ne 0) {
+        $k1 = ($k1 * $c1) -band $mask
+        $k1 = (($k1 -shl 15) -bor ($k1 -shr 17)) -band $mask
+        $k1 = ($k1 * $c2) -band $mask
+        $h1 = $h1 -bxor $k1
+    }
+    $h1 = $h1 -bxor [uint64]$len
+    $h1 = $h1 -bxor ($h1 -shr 16); $h1 = ($h1 * 0x85ebca6b) -band $mask
+    $h1 = $h1 -bxor ($h1 -shr 13); $h1 = ($h1 * 0xc2b2ae35) -band $mask
+    $h1 = $h1 -bxor ($h1 -shr 16)
+    return [BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]$h1), 0)
+}
+
+function Test-TcpPortsParallel {
+    param([string]$Ip, [int[]]$Ports, [int]$TimeoutMs = 1100)
+    $tasks = New-Object System.Collections.Generic.List[object]
+    foreach ($p in ($Ports | Where-Object { $_ -gt 0 -and $_ -le 65535 } | Select-Object -Unique)) {
+        $tcp = New-Object System.Net.Sockets.TcpClient
+        try {
+            $iar = $tcp.BeginConnect($Ip, $p, $null, $null)
+            $tasks.Add([PSCustomObject]@{ Port = $p; Client = $tcp; Handle = $iar })
+        } catch { $tcp.Close() }
+    }
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $pending = $false
+        foreach ($t in $tasks) { if (-not $t.Handle.IsCompleted) { $pending = $true; break } }
+        if (-not $pending) { break }
+        Start-Sleep -Milliseconds 40
+    }
+    $open = New-Object System.Collections.Generic.List[int]
+    foreach ($t in $tasks) {
+        try {
+            if ($t.Handle.IsCompleted -and $t.Client.Connected) {
+                $t.Client.EndConnect($t.Handle)
+                $open.Add($t.Port)
+            }
+        } catch {} finally { $t.Client.Close() }
+    }
+    return @($open | Sort-Object)
+}
+
+function Get-ServiceBanner {
+    param([string]$Ip, [int]$Port)
+    $tcp = New-Object System.Net.Sockets.TcpClient
+    try {
+        $iar = $tcp.BeginConnect($Ip, $Port, $null, $null)
+        if (-not ($iar.AsyncWaitHandle.WaitOne(1200, $false) -and $tcp.Connected)) { return $null }
+        $tcp.EndConnect($iar)
+        $stream = $tcp.GetStream(); $stream.ReadTimeout = 1200
+        $buf = New-Object byte[] 256
+        $read = $stream.Read($buf, 0, $buf.Length)
+        if ($read -gt 0) { return ([System.Text.Encoding]::ASCII.GetString($buf, 0, $read) -replace '[\r\n]+', ' ').Trim() }
+    } catch {} finally { $tcp.Close() }
+    return $null
+}
+
+function Get-TlsInfo {
+    param([string]$Ip, [int]$Port, [string]$SniHost = "")
+    if (-not $SniHost) { $SniHost = $Ip }
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $iar = $client.BeginConnect($Ip, $Port, $null, $null)
+        if (-not ($iar.AsyncWaitHandle.WaitOne(2200, $false) -and $client.Connected)) { return $null }
+        $client.EndConnect($iar)
+        $ssl = New-Object System.Net.Security.SslStream($client.GetStream(), $false, ([System.Net.Security.RemoteCertificateValidationCallback]{ $true }))
+        $ssl.ReadTimeout = 3000
+        $ssl.AuthenticateAsClient($SniHost)
+        $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($ssl.RemoteCertificate)
+        $sans = @()
+        $sanExt = $cert.Extensions | Where-Object { $_.Oid.Value -eq "2.5.29.17" }
+        if ($sanExt) {
+            foreach ($m in [regex]::Matches($sanExt.Format($true), 'DNS Name=([^\s,]+)')) { $sans += $m.Groups[1].Value }
+        }
+        $daysLeft = [int](($cert.NotAfter - (Get-Date)).TotalDays)
+        $info = [PSCustomObject]@{
+            Protocol = "$($ssl.SslProtocol)"; Cipher = "$($ssl.CipherAlgorithm) ($($ssl.CipherStrength)-bit)"
+            Subject = $cert.Subject; Issuer = $cert.Issuer
+            NotBefore = $cert.NotBefore.ToString("yyyy-MM-dd"); NotAfter = $cert.NotAfter.ToString("yyyy-MM-dd")
+            DaysLeft = $daysLeft; Thumbprint = $cert.Thumbprint
+            SelfSigned = ($cert.Subject -eq $cert.Issuer); SANs = ($sans | Select-Object -Unique)
+        }
+        $ssl.Close()
+        return $info
+    } catch { return $null } finally { $client.Close() }
+}
+
+function Get-TechFingerprint {
+    param([hashtable]$Headers, [string]$Html, [string]$Cookies)
+    $blob = ($Headers.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join "`n"
+    $tech = New-Object System.Collections.Generic.List[string]
+    if ($blob -match 'CF-Ray')                  { $tech.Add("Cloudflare Proxy") }
+    if ($blob -match 'X-Amz-Cf-Id')             { $tech.Add("AWS CloudFront") }
+    if ($blob -match 'X-Vercel-Id')             { $tech.Add("Vercel Edge") }
+    if ($blob -match 'X-Nf-Request-Id')         { $tech.Add("Netlify") }
+    if ($blob -match 'Fly-Request-Id')          { $tech.Add("Fly.io") }
+    if ($blob -match 'X-Litespeed-Cache|LiteSpeed') { $tech.Add("LiteSpeed Web Server") }
+    if ($blob -match 'Server=nginx|openresty')  { $tech.Add("Nginx/OpenResty") }
+    if ($blob -match 'Server=Apache')           { $tech.Add("Apache HTTP Server") }
+    if ($blob -match 'Server=Microsoft-IIS')    { $tech.Add("Microsoft IIS") }
+    if ($blob -match 'Server=uvicorn')          { $tech.Add("Python Uvicorn (ASGI/FastAPI)") }
+    if ($blob -match 'Server=gunicorn')         { $tech.Add("Python Gunicorn") }
+    if ($blob -match 'Server=Caddy')            { $tech.Add("Caddy") }
+    if ($blob -match 'X-Powered-By=Express')    { $tech.Add("Node.js Express") }
+    if ($blob -match 'X-Powered-By=PHP')        { $tech.Add("PHP") }
+    if ($blob -match 'X-Powered-By=Next\.js')   { $tech.Add("Next.js") }
+    if ($Cookies -match 'PHPSESSID')            { $tech.Add("PHP Session") }
+    if ($Cookies -match 'JSESSIONID')           { $tech.Add("Java Servlet/Spring") }
+    if ($Cookies -match 'laravel_session')      { $tech.Add("Laravel (PHP)") }
+    if ($Cookies -match 'csrftoken')            { $tech.Add("Django/Python CSRF") }
+    if ($Cookies -match 'connect\.sid')         { $tech.Add("Express-Session (Node.js)") }
+    if ($Html -match '/wp-content/|wp-includes/') { $tech.Add("WordPress") }
+    if ($Html -match '/_next/static/')          { $tech.Add("Next.js") }
+    if ($Html -match '/_nuxt/')                 { $tech.Add("Nuxt.js (Vue)") }
+    if ($Html -match 'cdn\.shopify\.com')       { $tech.Add("Shopify") }
+    if ($Html -match 'wixstatic\.com')          { $tech.Add("Wix") }
+    if ($Html -match 'webflow\.com')            { $tech.Add("Webflow") }
+    if ($Html -match '(?i)<meta[^>]+name=["'']generator["''][^>]+content=["'']([^"'']+)["'']') { $tech.Add("Generator: $($Matches[1])") }
+    if ($blob -match 'x-kinsta-|kinsta-cache')      { $tech.Add("Managed Host: Kinsta (GCP)") }
+    if ($blob -match 'x-powered-by=WP Engine|wpe-|wpengine') { $tech.Add("Managed Host: WP Engine") }
+    if ($blob -match 'x-siteground|sg-optimizer|siteground') { $tech.Add("Managed Host: SiteGround") }
+    if ($blob -match 'x-cloudways|cloudways')        { $tech.Add("Managed Host: Cloudways") }
+    if ($blob -match 'x-pantheon|pantheon')          { $tech.Add("Managed Host: Pantheon") }
+    if ($blob -match 'x-shopify|shopify')            { $tech.Add("SaaS Platform: Shopify") }
+    if ($blob -match 'x-wix-|wixstatic\.com')        { $tech.Add("SaaS Platform: Wix") }
+    if ($blob -match 'x-squarespace|squarespace')    { $tech.Add("SaaS Platform: Squarespace") }
+    if ($Html -match 'assets\.website-files\.com|data-wf-site') { $tech.Add("SaaS Platform: Webflow") }
+    if ($blob -match 'cf-pages|pages\.dev')          { $tech.Add("Cloudflare Pages") }
+    if ($blob -match 'x-github-request-id')          { $tech.Add("GitHub Pages") }
+    if ($blob -match 'x-turbo-charged-by=LiteSpeed') { $tech.Add("LiteSpeed Shared/VPS Host") }
+    if ($blob -match 'x-hostinger|hostinger')        { $tech.Add("Hosting: Hostinger") }
+    return @($tech | Select-Object -Unique)
+}
+
+function Get-LoadBalancerAndStorageHints {
+    param([hashtable]$Headers, [string]$BodyBlob, [string]$Cookies, [string[]]$Cnames, [string[]]$PrimaryIps)
+    $hBlob = ($Headers.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join "`n"
+    $lb = New-Object System.Collections.Generic.List[string]
+    $st = New-Object System.Collections.Generic.List[string]
+
+    # Load Balancer / Reverse Proxy signals
+    if ($PrimaryIps.Count -gt 1)                             { $lb.Add("Multi-IP DNS Round-Robin / Anycast ($($PrimaryIps.Count) A records)") }
+    if ($Cnames -match 'elb\.amazonaws\.com')                { $lb.Add("AWS Elastic Load Balancer (ELB/ALB/NLB)") }
+    if ($Cnames -match 'trafficmanager\.net|azurefd\.net')   { $lb.Add("Azure Traffic Manager / Front Door") }
+    if ($hBlob -match 'Server=awselb|AWSALB|AWSELB')         { $lb.Add("AWS Application/Classic Load Balancer") }
+    if ($Cookies -match 'AWSALB|AWSALBCORS|AWSELB')          { $lb.Add("AWS ALB Sticky Cookie") }
+    if ($Cookies -match 'BIGipServer')                       { $lb.Add("F5 BIG-IP Load Balancer / WAF") }
+    if ($Cookies -match 'INGRESSCOOKIE')                     { $lb.Add("Kubernetes NGINX Ingress LB") }
+    if ($Cookies -match 'SERVERID' -or $hBlob -match 'haproxy') { $lb.Add("HAProxy Load Balancer") }
+    if ($hBlob -match 'x-envoy-upstream-service-time|Server=envoy') { $lb.Add("Envoy Proxy / Service Mesh LB") }
+    if ($hBlob -match 'x-kong-upstream-latency')             { $lb.Add("Kong API Gateway / LB") }
+    if ($hBlob -match 'x-varnish|Via=.*varnish')             { $lb.Add("Varnish Cache / Reverse Proxy") }
+    if ($hBlob -match 'x-azure-ref|x-fd-features')           { $lb.Add("Azure Front Door / App Gateway") }
+    if ($hBlob -match 'CF-Ray')                              { $lb.Add("Cloudflare Anycast Edge Proxy") }
+
+    # Object Storage / Media Backend signals
+    $allText = "$hBlob`n$BodyBlob`n$($Cnames -join ' ')"
+    if ($allText -match 's3\.amazonaws\.com|s3\.[a-z0-9-]+\.amazonaws\.com|x-amz-request-id|Server=AmazonS3') { $st.Add("AWS S3 Object Storage") }
+    if ($allText -match '\.r2\.dev|r2\.cloudflarestorage\.com|cf-r2')    { $st.Add("Cloudflare R2 Storage") }
+    if ($allText -match 'storage\.googleapis\.com|x-goog-generation')   { $st.Add("Google Cloud Storage (GCS)") }
+    if ($allText -match '\.blob\.core\.windows\.net|x-ms-blob-type')    { $st.Add("Azure Blob Storage") }
+    if ($allText -match '\.digitaloceanspaces\.com')                    { $st.Add("DigitalOcean Spaces") }
+    if ($allText -match '\.wasabisys\.com')                             { $st.Add("Wasabi Cloud Storage") }
+    if ($allText -match '\.backblazeb2\.com')                           { $st.Add("Backblaze B2 Storage") }
+    if ($allText -match '\.b-cdn\.net|bunnycdn\.com')                   { $st.Add("Bunny Storage / CDN") }
+    if ($allText -match 'Server=MinIO|x-amz-bucket-region')             { $st.Add("MinIO / S3-Compatible Storage") }
+    if ($allText -match 'res\.cloudinary\.com')                         { $st.Add("Cloudinary Media Storage") }
+    if ($allText -match 'ik\.imagekit\.io|\.imgix\.net')                { $st.Add("ImageKit / Imgix Media Storage") }
+
+    return [PSCustomObject]@{
+        LoadBalancers = @($lb | Select-Object -Unique)
+        Storage       = @($st | Select-Object -Unique)
+    }
+}
+
+function Get-IpIntelligence {
+    param([string]$Ip, [string]$RoleLabel = "Target IP")
+    if ($script:IpIntelCache.ContainsKey($Ip)) {
+        $cached = $script:IpIntelCache[$Ip].PSObject.Copy()
+        $cached.Role = $RoleLabel
+        return $cached
+    }
+
+    $ptrs = @()
+    foreach ($srv in @($null, "1.1.1.1", "8.8.8.8")) {
+        try {
+            $p = @{ Name = $Ip; Type = "PTR"; ErrorAction = "Stop" }
+            if ($srv) { $p["Server"] = $srv }
+            $res = Resolve-DnsName @p
+            foreach ($r in $res) { if ($r.NameHost) { $ptrs += $r.NameHost } }
+        } catch {}
+    }
+    $ptrs = @($ptrs | Select-Object -Unique)
+
+    $ipapi = $null; $ipwho = $null; $ipinfo = $null; $rdap = $null; $shodan = $null; $bgp = $null; $ripestat = $null; $abuse = $null
+    $tmo = [Math]::Min($TimeoutSec, 5)
+    try { $ipapi    = Invoke-RestMethod -Uri "http://ip-api.com/json/$Ip?fields=status,country,regionName,city,isp,org,as,asname,reverse,mobile,proxy,hosting,timezone,query" -TimeoutSec $tmo } catch {}
+    try { $ipwho    = Invoke-RestMethod -Uri "https://ipwho.is/$Ip" -TimeoutSec $tmo } catch {}
+    try { $ipinfo   = Invoke-RestMethod -Uri "https://ipinfo.io/$Ip/json" -TimeoutSec $tmo } catch {}
+    try { $rdap     = Invoke-RestMethod -Uri "https://rdap.org/ip/$Ip" -TimeoutSec $tmo } catch {}
+    try { $bgp      = Invoke-RestMethod -Uri "https://api.bgpview.io/ip/$Ip" -TimeoutSec $tmo } catch {}
+    try { $ripestat = Invoke-RestMethod -Uri "https://stat.ripe.net/data/prefix-overview/data.json?resource=$Ip" -TimeoutSec $tmo } catch {}
+    try { $shodan   = Invoke-RestMethod -Uri "https://internetdb.shodan.io/$Ip" -TimeoutSec $tmo } catch {}
+    if ($AbuseIpDbKey) {
+        try { $abuse = (Invoke-RestMethod -Uri "https://api.abuseipdb.com/api/v2/check?ipAddress=$Ip&maxAgeInDays=90" -Headers @{ "Key" = $AbuseIpDbKey; "Accept" = "application/json" } -TimeoutSec $tmo).data } catch {}
+    }
+
+    $allPtrs = @($ptrs + $ipapi.reverse + $ipinfo.hostname + $bgp.data.ptr_record + $shodan.hostnames) | Where-Object { $_ } | Select-Object -Unique
+    $ripeHolder = if ($ripestat.data.asns) { ($ripestat.data.asns | ForEach-Object { "AS$($_.asn) $($_.holder)" }) -join " " } else { "" }
+    $providerBlob = @($ipapi.isp, $ipapi.org, $ipapi.as, $ipapi.asname, $ipwho.connection.isp, $ipwho.connection.org, $ipinfo.org, $rdap.name, $ripeHolder, $abuse.isp, ($allPtrs -join " ")) -join " "
+    $classification = Get-HostingClassification -Text $providerBlob
+
+    $asn   = if ($ipapi.as) { $ipapi.as } elseif ($ipinfo.org) { $ipinfo.org } elseif ($ripeHolder) { $ripeHolder } elseif ($ipwho.connection.asn) { "AS$($ipwho.connection.asn) $($ipwho.connection.isp)" } else { "Unknown" }
+    $isp   = if ($ipapi.isp) { $ipapi.isp } elseif ($ipwho.connection.isp) { $ipwho.connection.isp } elseif ($abuse.isp) { $abuse.isp } else { "Unknown" }
+    $org   = if ($ipapi.org) { $ipapi.org } elseif ($ipwho.connection.org) { $ipwho.connection.org } elseif ($rdap.name) { $rdap.name } else { "Unknown" }
+    $loc   = @($ipapi.city, $ipapi.regionName, $ipapi.country) | Where-Object { $_ }
+    if (-not $loc) { $loc = @($ipinfo.city, $ipinfo.region, $ipinfo.country) | Where-Object { $_ } }
+    $cidr  = if ($rdap.cidr0_cidrs) { ($rdap.cidr0_cidrs | ForEach-Object { "$($_.v4prefix)/$($_.length)" }) -join ', ' } elseif ($ripestat.data.resource) { $ripestat.data.resource } else { "" }
+
+    $shodanPorts = if ($shodan -and $shodan.ports) { @($shodan.ports) } else { @() }
+    $probeSet = @(21, 22, 23, 25, 53, 80, 110, 143, 443, 465, 587, 623, 993, 995, 2082, 2083, 2086, 2087, 2095, 2096, 2222, 2375, 2376, 3000, 3306, 3389, 5000, 5432, 6379, 6443, 8000, 8080, 8090, 8443, 9000, 9090, 9200, 10000, 11211, 27017) + $shodanPorts | Select-Object -Unique
+    $openPorts = Test-TcpPortsParallel -Ip $Ip -Ports $probeSet -TimeoutMs 1100
+
+    $sshBanner = if ($openPorts -contains 22) { Get-ServiceBanner -Ip $Ip -Port 22 } else { $null }
+    $ftpBanner = if ($openPorts -contains 21) { Get-ServiceBanner -Ip $Ip -Port 21 } else { $null }
+
+    # PeeringDB + RIPEstat Upstream ISP Backbone Transit Lookup
+    $asnNum = $null
+    if ($asn -match 'AS(\d+)') { $asnNum = $Matches[1] }
+    elseif ($ripestat.data.asns -and $ripestat.data.asns[0].asn) { $asnNum = "$($ripestat.data.asns[0].asn)" }
+    $peeringType = "Unknown"; $peeringScope = ""; $peeringRatio = ""
+    $upstreamBackbone = @()
+    if ($asnNum) {
+        try {
+            $pdb = Invoke-RestMethod -Uri "https://www.peeringdb.com/api/net?asn=$asnNum" -TimeoutSec $tmo
+            if ($pdb.data -and $pdb.data.Count -gt 0) {
+                $peeringType  = $pdb.data[0].info_type
+                $peeringScope = $pdb.data[0].info_scope
+                $peeringRatio = $pdb.data[0].info_ratio
+            }
+        } catch {}
+        try {
+            $nb = Invoke-RestMethod -Uri "https://stat.ripe.net/data/asn-neighbours/data.json?resource=AS$asnNum" -TimeoutSec $tmo
+            $leftTop = @($nb.data.neighbours | Where-Object { $_.type -eq "left" } | Sort-Object power -Descending | Select-Object -First 4)
+            foreach ($lt in $leftTop) {
+                try {
+                    $ao = Invoke-RestMethod -Uri "https://stat.ripe.net/data/as-overview/data.json?resource=AS$($lt.asn)" -TimeoutSec 3
+                    $hName = if ($ao.data.holder) { $ao.data.holder } else { "AS$($lt.asn)" }
+                    $upstreamBackbone += "AS$($lt.asn) ($hName)"
+                } catch { $upstreamBackbone += "AS$($lt.asn)" }
+            }
+        } catch {}
+    }
+
+    $isCdn = ($classification -like "CDN*") -or ($classification -like "PaaS*") -or ($classification -like "SaaS*")
+    $portHints = New-Object System.Collections.Generic.List[string]
+    if (-not $isCdn) {
+        if ($openPorts -contains 2082 -or $openPorts -contains 2083 -or $openPorts -contains 2087) { $portHints.Add("cPanel/WHM (2082/2083/2087)") }
+        if ($openPorts -contains 2222)  { $portHints.Add("DirectAdmin (2222)") }
+        if ($openPorts -contains 8090)  { $portHints.Add("CyberPanel (8090)") }
+        if ($openPorts -contains 10000) { $portHints.Add("Webmin/Virtualmin (10000)") }
+        if ($openPorts -contains 8443)  { $portHints.Add("Plesk/Alt-HTTPS (8443)") }
+    } elseif ($classification -like "*Cloudflare*") {
+        $portHints.Add("Cloudflare Edge Ports (2082/2083/8443 are Cloudflare-proxied, not cPanel)")
+    }
+    if ($openPorts -contains 22)    { $portHints.Add("SSH Open (22 - VPS/Dedicated)") }
+    if ($openPorts -contains 3389)  { $portHints.Add("RDP Open (3389 - Windows VPS)") }
+    if ($openPorts -contains 623)   { $portHints.Add("IPMI/BMC Out-of-Band (623 - Bare-Metal/Dedicated)") }
+    if ($openPorts -contains 2375 -or $openPorts -contains 2376 -or $openPorts -contains 6443) { $portHints.Add("Docker/Kubernetes API Exposed") }
+    if ($openPorts -contains 3306 -or $openPorts -contains 5432 -or $openPorts -contains 6379 -or $openPorts -contains 27017 -or $openPorts -contains 9200 -or $openPorts -contains 11211) {
+        $portHints.Add("Exposed DB/Cache Port (3306/5432/6379/9200/11211/27017)")
+    }
+
+    $ptrBlob = ($allPtrs -join " ").ToLower()
+    $serverTier = if ($isCdn) {
+        "Anycast Edge / CDN / PaaS"
+    } elseif ($openPorts -contains 623 -or $ptrBlob -match 'baremetal|dedi|colo|static\..*your-server\.de|ns\d+\.ip-') {
+        "Dedicated / Bare-Metal / Colocation Likely"
+    } elseif ($openPorts -contains 2082 -or $openPorts -contains 2083 -or $openPorts -contains 2222 -or $openPorts -contains 8090) {
+        "Managed / Shared / Control-Panel Hosting"
+    } elseif ($classification -like "Cloud/VPS:*") {
+        "Cloud Hyperscaler VM / Container / LB"
+    } elseif ($classification -like "VPS/*") {
+        "Cloud VPS / Virtual Private Server"
+    } elseif ($peeringType -eq "NSP") {
+        "ISP / Network Backbone Transit"
+    } else {
+        "Datacenter Server (VPS or Dedicated)"
+    }
+
+    $obj = [PSCustomObject]@{
+        IP               = $Ip
+        Role             = $RoleLabel
+        Classification   = $classification
+        ServerTier       = $serverTier
+        IsCDN            = $isCdn
+        ASN              = $asn
+        ISP              = $isp
+        Organization     = $org
+        RDAPNetblock     = "$($rdap.handle) ($($rdap.name)) $cidr".Trim()
+        RIRCountry       = $rdap.country
+        Location         = ($loc -join ", ")
+        Timezone         = $(if ($ipapi.timezone) { $ipapi.timezone } elseif ($ipwho.timezone.id) { $ipwho.timezone.id } else { "N/A" })
+        PeeringDB        = $(if ($peeringType -ne "Unknown") { "$peeringType | Scope=$peeringScope | Ratio=$peeringRatio" } else { "Not listed" })
+        ISPBackbone      = $(if ($upstreamBackbone.Count -gt 0) { $upstreamBackbone -join "; " } else { "Unknown / Direct Peer" })
+        DatacenterFlag   = $(if ($null -ne $ipapi.hosting) { $ipapi.hosting } else { "N/A" })
+        ProxyFlag        = $(if ($null -ne $ipapi.proxy)   { $ipapi.proxy }   else { "N/A" })
+        MobileFlag       = $(if ($null -ne $ipapi.mobile)  { $ipapi.mobile }  else { "N/A" })
+        PTR_Hostnames    = ($allPtrs -join ", ")
+        ShodanPorts      = ($shodanPorts -join ", ")
+        OpenPortsNow     = ($openPorts -join ", ")
+        OpenPortsArray   = $openPorts
+        ShodanCPEs       = $(if ($shodan.cpes) { $shodan.cpes -join ", " } else { "" })
+        ShodanTags       = $(if ($shodan.tags) { $shodan.tags -join ", " } else { "" })
+        ShodanVulnsCnt   = $(if ($shodan.vulns) { $shodan.vulns.Count } else { 0 })
+        SSHBanner        = $sshBanner
+        FTPBanner        = $ftpBanner
+        StackHints       = ($portHints -join "; ")
+    }
+    $script:IpIntelCache[$Ip] = $obj
+    return $obj
+}
+
+# ==============================================================================
+# INTERACTIVE PROMPT & MODE DETECTION
+# ==============================================================================
+while ([string]::IsNullOrWhiteSpace($Target)) {
+    $Target = Read-Host "Enter Domain Name, IP Address, IP:Port, or URL (e.g. example.com or 129.154.242.170:3000)"
+}
+$Target = $Target.Trim()
+
+$rawInput = if ($Target -match '^[a-zA-Z][a-zA-Z0-9+.-]*://') { $Target } else { "http://$Target" }
+$uri = [System.Uri]$rawInput
+$targetHost = $uri.Host.TrimEnd('.').ToLower()
+$explicitPort = if ($Target -match ':\d+(/|$|\?)') { $uri.Port } elseif ($Target -match '^https://') { 443 } elseif ($Target -match '^http://') { 80 } else { $null }
+
+$ipCheck = $null
+$isIpTarget = [System.Net.IPAddress]::TryParse($targetHost, [ref]$ipCheck)
+
+# ==============================================================================
+# MODE A: DOMAIN -> CLOUDFLARE ORIGIN-LEAK AUDIT, HOSTING/VPS & BACKEND IP
+# ==============================================================================
+if (-not $isIpTarget) {
+    $domain = $targetHost
+    $apex = Get-ApexDomain -Domain $domain
+    $reportExport = [ordered]@{ Timestamp = (Get-Date).ToString("o"); Mode = "Domain"; Domain = $domain; Apex = $apex }
+
+    Write-Host "`n==================== DOMAIN DEEP HOSTING & CLOUDFLARE ORIGIN INSPECTOR ====================" -ForegroundColor Cyan
+    Write-Host "Input  : $Target"
+    Write-Host "Domain : $domain (Apex: $apex)"
+    Write-Host "==========================================================================================`n" -ForegroundColor Cyan
+
+    $discoveredIps = New-Object System.Collections.Generic.List[object]
+    function Add-IpCandidate {
+        param([string]$Ip, [string]$Role, [int]$ScoreBoost = 10)
+        $tmp = $null
+        if ([System.Net.IPAddress]::TryParse($Ip, [ref]$tmp) -and $tmp.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+            if ($Ip -notmatch '^(10\.|127\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|0\.)') {
+                $discoveredIps.Add([PSCustomObject]@{ Ip = $Ip; Role = $Role; ScoreBoost = $ScoreBoost })
+            }
+        }
+    }
+
+    # --- 1. Multi-Resolver DNS & Email/SRV/SPF Origin-Leak Audit ---
+    Write-Host "[1/7] Deep DNS & Email-Origin Audit (A, AAAA, CNAME, NS, MX, TXT/SPF, SRV, DMARC, DKIM, SOA, CAA, DNSSEC)..." -ForegroundColor Cyan
+    $primaryIps = @()
+    $allCnames = @()
+    $cloudflareDetected = $false
+    $backendClues = New-Object System.Collections.Generic.List[string]
+    $connectedExternalHosts = New-Object System.Collections.Generic.List[string]
+    $lbStorageResult = $null
+    $faviconHash = $null
+
+    foreach ($srv in @($null, "1.1.1.1", "8.8.8.8", "9.9.9.9")) {
+        $srvLabel = if ($srv) { $srv } else { "Local" }
+        try {
+            $p = @{ Name = $domain; Type = "A"; ErrorAction = "Stop" }
+            if ($srv) { $p["Server"] = $srv }
+            $recs = Resolve-DnsName @p
+            foreach ($r in $recs) {
+                if ($r.Type -eq "A" -and $r.IPAddress) {
+                    $primaryIps += $r.IPAddress
+                    Add-IpCandidate -Ip $r.IPAddress -Role "Primary-A ($srvLabel)" -ScoreBoost 20
+                } elseif ($r.Type -eq "CNAME" -and $r.NameHost) {
+                    $allCnames += $r.NameHost
+                    Write-Host "  CNAME ($srvLabel) : $($r.NameHost) -> [$(Get-HostingClassification -Text $r.NameHost)]" -ForegroundColor Yellow
+                    if ($r.NameHost -match 'cloudflare') { $cloudflareDetected = $true }
+                }
+            }
+        } catch {}
+    }
+    $primaryIps = @($primaryIps | Select-Object -Unique)
+    Write-Host "  Primary IPv4 (A) : $(if ($primaryIps) { $primaryIps -join ', ' } else { 'None found' })" -ForegroundColor Green
+
+    try {
+        $aaaa = @(Resolve-DnsName -Name $domain -Type AAAA -ErrorAction Stop | Where-Object { $_.Type -eq "AAAA" -and $_.IPAddress } | Select-Object -ExpandProperty IPAddress -Unique)
+        if ($aaaa) { Write-Host "  IPv6 (AAAA)      : $($aaaa -join ', ')" }
+    } catch {}
+
+    foreach ($recType in @("NS", "MX", "TXT", "SOA", "CAA")) {
+        try {
+            $recs = Resolve-DnsName -Name $apex -Type $recType -ErrorAction Stop
+            if ($recType -eq "NS") {
+                $nsHosts = @($recs | Where-Object { $_.Type -eq "NS" -and $_.NameHost } | Select-Object -ExpandProperty NameHost -Unique)
+                Write-Host "  Nameservers (NS) : $($nsHosts -join ', ')"
+                foreach ($ns in $nsHosts) {
+                    if ($ns -match 'cloudflare') { $cloudflareDetected = $true }
+                    $cls = Get-HostingClassification -Text $ns
+                    if ($cls -notlike "Hosting/ISP:*") { Write-Host "    -> NS Provider: $cls" -ForegroundColor Yellow }
+                }
+            } elseif ($recType -eq "MX") {
+                foreach ($mx in ($recs | Where-Object { $_.Type -eq "MX" -and $_.NameExchange -and $_.NameExchange -ne "." })) {
+                    Write-Host "  Mail (MX $($mx.Preference))     : $($mx.NameExchange)"
+                    if ($mx.NameExchange -match 'secureserver\.net')  { $backendClues.Add("MX points to GoDaddy (secureserver.net)") }
+                    if ($mx.NameExchange -match 'hostinger\.com')     { $backendClues.Add("MX points to Hostinger") }
+                    if ($mx.NameExchange -match 'stackmail\.com')     { $backendClues.Add("MX points to 20i / StackCP") }
+                    if ($mx.NameExchange -match 'privateemail\.com')  { $backendClues.Add("MX points to Namecheap PrivateEmail") }
+                    if ($mx.NameExchange -match 'mx\.cloudflare\.net'){ $backendClues.Add("MX uses Cloudflare Email Routing") }
+                    if ($mx.NameExchange -match 'google\.com|googlemail\.com') { $backendClues.Add("MX uses Google Workspace (mail decoupled from VPS)") }
+                    if ($mx.NameExchange -match 'protection\.outlook\.com')    { $backendClues.Add("MX uses Microsoft 365 (mail decoupled from VPS)") }
+                    try {
+                        $mxIps = @(Resolve-DnsName -Name $mx.NameExchange -Type A -ErrorAction Stop | Where-Object { $_.Type -eq "A" -and $_.IPAddress } | Select-Object -ExpandProperty IPAddress)
+                        foreach ($mip in $mxIps) {
+                            Write-Host "    -> MX Server IP: $mip" -ForegroundColor DarkCyan
+                            Add-IpCandidate -Ip $mip -Role "MX ($($mx.NameExchange))" -ScoreBoost 15
+                        }
+                    } catch {}
+                }
+            } elseif ($recType -eq "TXT") {
+                foreach ($t in ($recs | Where-Object { $_.Type -eq "TXT" -and $_.Strings })) {
+                    $txtVal = $t.Strings -join ""
+                    Write-Host "  TXT              : $txtVal"
+                    if ($txtVal -match 'websitewelcome\.com')     { $backendClues.Add("SPF includes websitewelcome.com (HostGator/Bluehost/EIG)") }
+                    if ($txtVal -match 'spf\.hostinger\.com')     { $backendClues.Add("SPF includes Hostinger") }
+                    if ($txtVal -match 'mailchannels\.net')       { $backendClues.Add("SPF includes MailChannels (common on cPanel/Cloud shared hosts)") }
+                    if ($txtVal -match 'hostedemail\.com')        { $backendClues.Add("SPF includes hostedemail.com") }
+                    if ($txtVal -match 'shopify-verification')    { $backendClues.Add("TXT verification: Shopify") }
+                    if ($txtVal -match 'vercel-domain-verification') { $backendClues.Add("TXT verification: Vercel") }
+                    if ($txtVal -match 'netlify-verification')    { $backendClues.Add("TXT verification: Netlify") }
+                    if ($txtVal -match 'heroku-domain-verification') { $backendClues.Add("TXT verification: Heroku") }
+                    if ($txtVal -match 'google-site-verification'){ $backendClues.Add("TXT verification: Google Search Console / Workspace") }
+                    if ($txtVal -match '^MS=')                    { $backendClues.Add("TXT verification: Microsoft 365 / Azure") }
+                    foreach ($m in [regex]::Matches($txtVal, 'ip4:(\d+\.\d+\.\d+\.\d+)')) {
+                        Write-Host "    -> SPF Origin Leak IP: $($m.Groups[1].Value)" -ForegroundColor Magenta
+                        Add-IpCandidate -Ip $m.Groups[1].Value -Role "SPF-TXT-ip4" -ScoreBoost 25
+                    }
+                    foreach ($m in [regex]::Matches($txtVal, '(?:^|\s)[+~?-]?(?:a|mx|include|redirect)[:=]([a-zA-Z0-9.-]+)')) {
+                        $refHost = $m.Groups[1].Value.ToLower()
+                        try {
+                            $refIps = @(Resolve-DnsName -Name $refHost -Type A -ErrorAction Stop | Where-Object { $_.Type -eq "A" -and $_.IPAddress } | Select-Object -ExpandProperty IPAddress)
+                            foreach ($rip in $refIps) { Add-IpCandidate -Ip $rip -Role "SPF-Ref ($refHost)" -ScoreBoost 12 }
+                        } catch {}
+                    }
+                }
+            } elseif ($recType -eq "SOA") {
+                $soa = $recs | Where-Object { $_.Type -eq "SOA" -and $_.PrimaryServer } | Select-Object -First 1
+                if ($soa) { Write-Host "  SOA              : Primary=$($soa.PrimaryServer) | Admin=$($soa.NameAdministrator) | Serial=$($soa.SerialNumber)" }
+            } elseif ($recType -eq "CAA") {
+                foreach ($c in ($recs | Where-Object { $_.Type -eq "CAA" -and $_.Value })) { Write-Host "  CAA              : $($c.Tag) $($c.Value)" }
+            }
+        } catch {}
+    }
+
+    # Check common SRV records that often expose direct VPS/Mail/Autodiscover hosts
+    foreach ($srvName in @("_autodiscover._tcp.$apex", "_sip._tls.$apex", "_imaps._tcp.$apex", "_submission._tcp.$apex", "_minecraft._tcp.$apex")) {
+        try {
+            $srvs = Resolve-DnsName -Name $srvName -Type SRV -ErrorAction Stop | Where-Object { $_.Type -eq "SRV" -and $_.NameTarget -and $_.NameTarget -ne "." }
+            foreach ($sv in $srvs) {
+                Write-Host "  SRV ($srvName) -> $($sv.NameTarget):$($sv.Port)" -ForegroundColor DarkCyan
+                $sIps = @(Resolve-DnsName -Name $sv.NameTarget -Type A -ErrorAction Stop | Where-Object { $_.Type -eq "A" -and $_.IPAddress } | Select-Object -ExpandProperty IPAddress)
+                foreach ($si in $sIps) { Add-IpCandidate -Ip $si -Role "SRV ($srvName -> $($sv.NameTarget))" -ScoreBoost 15 }
+            }
+        } catch {}
+    }
+
+    try {
+        $dmarc = Resolve-DnsName -Name "_dmarc.$apex" -Type TXT -ErrorAction Stop | Where-Object { $_.Type -eq "TXT" -and $_.Strings }
+        foreach ($d in $dmarc) { Write-Host "  DMARC            : $($d.Strings -join '')" }
+    } catch {}
+    $dkimFound = @()
+    foreach ($sel in @("default", "selector1", "selector2", "google", "k1", "mail")) {
+        try {
+            $dk = Resolve-DnsName -Name "$sel._domainkey.$apex" -Type TXT -ErrorAction Stop | Where-Object { $_.Type -eq "TXT" -and $_.Strings }
+            if ($dk) { $dkimFound += $sel }
+        } catch {}
+    }
+    if ($dkimFound) { Write-Host "  DKIM Selectors   : $($dkimFound -join ', ')" }
+    try {
+        $ds = Invoke-RestMethod -Uri "https://dns.google/resolve?name=$apex&type=DS" -TimeoutSec 4
+        Write-Host "  DNSSEC (DS)      : $(if ($ds.Answer) { 'Signed (' + $ds.Answer.Count + ' DS record)' } else { 'Not signed' })"
+    } catch {}
+
+    # --- 2. Domain Registration RDAP ---
+    Write-Host "`n[2/7] Querying Domain Registration (RDAP / Age / Registrar)..." -ForegroundColor Cyan
+    try {
+        $drdap = Invoke-RestMethod -Uri "https://rdap.org/domain/$apex" -TimeoutSec $TimeoutSec
+        $registrar = ""
+        foreach ($ent in $drdap.entities) {
+            if ($ent.roles -contains "registrar" -and $ent.vcardArray) {
+                foreach ($v in $ent.vcardArray[1]) { if ($v[0] -eq "fn") { $registrar = $v[3] } }
+            }
+        }
+        $regDate = ($drdap.events | Where-Object { $_.eventAction -eq "registration" } | Select-Object -First 1).eventDate
+        $expDate = ($drdap.events | Where-Object { $_.eventAction -eq "expiration" }   | Select-Object -First 1).eventDate
+        $ageDays = if ($regDate) { [int]((Get-Date) - [DateTime]::Parse($regDate)).TotalDays } else { "Unknown" }
+        Write-Host "  Registrar   : $registrar"
+        Write-Host "  Created     : $regDate (Age: $ageDays days) | Expires: $expDate"
+        Write-Host "  Status      : $(($drdap.status) -join ', ')"
+    } catch { Write-Host "  Domain RDAP : unavailable for this TLD" -ForegroundColor DarkGray }
+
+    # --- 3. Live HTTP/HTTPS, Security Headers, Favicon Hash, JS/HTML IP Leaks & TLS ---
+    Write-Host "`n[3/7] Live HTTP/HTTPS, TLS, Favicon Hash & HTML/JS Origin-Leak Inspection..." -ForegroundColor Cyan
+    $domainBaseline = $null
+    $schemesToTest = if ($explicitPort -eq 80) { @("http") } elseif ($explicitPort -eq 443) { @("https") } else { @("https", "http") }
+    foreach ($sch in $schemesToTest) {
+        $pNum = if ($explicitPort) { $explicitPort } elseif ($sch -eq "https") { 443 } else { 80 }
+        $testUrl = "${sch}://${domain}:${pNum}/"
+        if ($sch -eq "https" -and $primaryIps.Count -gt 0) {
+            $tls = Get-TlsInfo -Ip $primaryIps[0] -Port $pNum -SniHost $domain
+            if ($tls) {
+                Write-Host "  [TLS :$pNum] Protocol=$($tls.Protocol) | Cipher=$($tls.Cipher)"
+                Write-Host "  [TLS :$pNum] Subject=$($tls.Subject) | Issuer=$($tls.Issuer)"
+                Write-Host "  [TLS :$pNum] Valid=$($tls.NotBefore) to $($tls.NotAfter) ($($tls.DaysLeft) days left)"
+                if ($tls.SANs) { Write-Host "  [TLS :$pNum] SANs ($($tls.SANs.Count)): $(($tls.SANs | Select-Object -First 12) -join ', ')" }
+            }
+        }
+        try {
+            [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $resp = Invoke-WebRequest -Uri $testUrl -Method Get -TimeoutSec $TimeoutSec -MaximumRedirection 3 -UseBasicParsing -ErrorAction Stop
+            $sw.Stop()
+            $title = if ($resp.Content -match '(?is)<title[^>]*>(.*?)</title>') { ($Matches[1] -replace '\s+', ' ').Trim() } else { "(none)" }
+            Write-Host "  [$($sch.ToUpper()) :$pNum] Status=$($resp.StatusCode) | Time=$($sw.ElapsedMilliseconds)ms | Len=$($resp.Content.Length)B | Title=$title"
+
+            $hdrMap = @{}
+            foreach ($k in $resp.Headers.Keys) { $hdrMap["$k"] = "$($resp.Headers[$k])" }
+            if ($hdrMap.ContainsKey("CF-Ray") -or $hdrMap["Server"] -match 'cloudflare') { $cloudflareDetected = $true }
+
+            $techStack = Get-TechFingerprint -Headers $hdrMap -Html $resp.Content -Cookies "$($resp.Headers['Set-Cookie'])"
+            if ($techStack) { Write-Host "  Tech Stack  : $($techStack -join ' | ')" -ForegroundColor Green }
+
+            foreach ($h in $hdrMap.Keys) {
+                if ($h -match '^(server|via|x-|cf-|fly-|set-cookie|strict-transport|content-security|access-control|server-timing)') {
+                    Write-Host "    Header: $h = $($hdrMap[$h])" -ForegroundColor Yellow
+                }
+                foreach ($m in [regex]::Matches($hdrMap[$h], '\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b')) {
+                    Add-IpCandidate -Ip $m.Groups[1].Value -Role "Header-IP-Leak($h)" -ScoreBoost 20
+                }
+            }
+
+            $secHeaders = @('Strict-Transport-Security','Content-Security-Policy','X-Frame-Options','X-Content-Type-Options','Referrer-Policy','Permissions-Policy')
+            $presentSec = @($secHeaders | Where-Object { $hdrMap.ContainsKey($_) })
+            $missingSec = @($secHeaders | Where-Object { $presentSec -notcontains $_ })
+            Write-Host "  Sec Headers : Present=[$($presentSec -join ', ')] | Missing=[$($missingSec -join ', ')]"
+
+            if (-not $domainBaseline) {
+                $domainBaseline = @{ Scheme = $sch; Port = $pNum; Status = [int]$resp.StatusCode; Length = $resp.Content.Length; Title = $title }
+            }
+
+            # Scan HTML + JS + standard endpoints for leaked hardcoded IPv4s or internal subdomains
+            $textCorpus = New-Object System.Collections.Generic.List[string]
+            $textCorpus.Add($resp.Content)
+            foreach ($ep in @("/robots.txt", "/sitemap.xml", "/.well-known/security.txt", "/feed/")) {
+                try { $sub = Invoke-WebRequest -Uri "${sch}://${domain}:${pNum}${ep}" -Method Get -TimeoutSec 3 -UseBasicParsing -ErrorAction Stop; $textCorpus.Add($sub.Content) } catch {}
+            }
+            $jsCount = 0
+            foreach ($m in [regex]::Matches($resp.Content, '(?i)<script[^>]+src=["'']([^"'']+)["'']')) {
+                $src = $m.Groups[1].Value
+                if (($src -notmatch '^https?://' -or $src -match "^https?://$([regex]::Escape($domain))") -and $jsCount -lt 5) {
+                    $jsUrl = if ($src -match '^https?://') { $src } elseif ($src.StartsWith("/")) { "${sch}://${domain}:${pNum}$src" } else { "${sch}://${domain}:${pNum}/$src" }
+                    try { $jsResp = Invoke-WebRequest -Uri $jsUrl -Method Get -TimeoutSec 3 -UseBasicParsing -ErrorAction Stop; $textCorpus.Add($jsResp.Content); $jsCount++ } catch {}
+                }
+            }
+            foreach ($chunk in $textCorpus) {
+                foreach ($m in [regex]::Matches($chunk, '\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b')) {
+                    Add-IpCandidate -Ip $m.Groups[1].Value -Role "HTML/JS-Hardcoded-IP" -ScoreBoost 18
+                }
+                foreach ($m in [regex]::Matches($chunk, 'https?://([a-zA-Z0-9.-]+)')) {
+                    $subHost = $m.Groups[1].Value.ToLower()
+                    if ($subHost -ne $domain) {
+                        if ($subHost -like "*$apex") {
+                            try {
+                                $sIps = Resolve-DnsName -Name $subHost -Type A -ErrorAction Stop | Where-Object { $_.Type -eq "A" -and $_.IPAddress }
+                                foreach ($si in $sIps) { Add-IpCandidate -Ip $si.IPAddress -Role "HTML/JS-Subdomain ($subHost)" -ScoreBoost 15 }
+                            } catch {}
+                        } elseif ($subHost -notmatch '(w3\.org|schema\.org|ogp\.me|xmlns\.com)') {
+                            $connectedExternalHosts.Add($subHost)
+                        }
+                    }
+                }
+            }
+            $lbStorageResult = Get-LoadBalancerAndStorageHints -Headers $hdrMap -BodyBlob ($textCorpus -join "`n") -Cookies "$($resp.Headers['Set-Cookie'])" -Cnames $allCnames -PrimaryIps $primaryIps
+            if ($lbStorageResult.LoadBalancers) { Write-Host "  Load Balancer : $($lbStorageResult.LoadBalancers -join ' | ')" -ForegroundColor Cyan }
+            if ($lbStorageResult.Storage)       { Write-Host "  Storage       : $($lbStorageResult.Storage -join ' | ')" -ForegroundColor Cyan }
+
+            # Favicon MurmurHash3 + MD5 for Shodan/Censys/FOFA Origin Search
+            try {
+                $wc = New-Object System.Net.WebClient
+                $favBytes = $wc.DownloadData("${sch}://${domain}:${pNum}/favicon.ico")
+                if ($favBytes -and $favBytes.Length -gt 0) {
+                    $faviconHash = Get-ShodanFaviconHash -Bytes $favBytes
+                    $md5 = ([System.BitConverter]::ToString(([System.Security.Cryptography.MD5]::Create().ComputeHash($favBytes))) -replace '-', '').ToLower()
+                    Write-Host "  Favicon Hash: Shodan=[http.favicon.hash:$faviconHash] | FOFA=[icon_hash=`"$faviconHash`"] | MD5=[$md5]" -ForegroundColor Cyan
+                }
+            } catch {}
+            break
+        } catch {
+            $wr = $_.Exception.Response
+            if ($wr) {
+                if ($wr.Headers['CF-Ray'] -or $wr.Headers['Server'] -match 'cloudflare') { $cloudflareDetected = $true }
+                Write-Host "  [$($sch.ToUpper()) :$pNum] HTTP $([int]$wr.StatusCode) | Server=$($wr.Headers['Server']) | CF-Ray=$($wr.Headers['CF-Ray'])"
+            }
+        } finally { [Net.ServicePointManager]::ServerCertificateValidationCallback = $null }
+    }
+
+    if ($cloudflareDetected) {
+        Write-Host "`n  [!] CLOUDFLARE DETECTED -> Activating Deep Origin-Leak Audit (Historical DNS, CT Issuers, Subdomains, Direct SNI & Host Verification)..." -ForegroundColor Yellow
+    }
+
+    # --- 4. Multi-Source Origin / Backend IP Hunting ---
+    Write-Host "`n[4/7] Hunting Backend / Origin IPs (Mnemonic PDNS, SubdomainCenter, HackerTarget, crt.sh, URLScan, ThreatMiner, 60+ Origin Subdomains)..." -ForegroundColor Cyan
+    $subCandidates = New-Object System.Collections.Generic.List[string]
+    $originWordlist = @(
+        'direct','direct-connect','origin','origin-www','cpanel','whm','webmail','mail','mail2','smtp','imap','pop','pop3',
+        'ftp','sftp','ssh','vpn','dev','dev2','staging','stage','uat','test','beta','alpha','demo','sandbox','api','api2',
+        'app','backend','server','srv','vps','node','host','panel','admin','portal','dashboard','db','mysql','old','legacy',
+        'backup','bak','static','cdn','media','files','uploads','shop','blog','forum','status','monitor','grafana','git',
+        'gitlab','ci','ws','wss','socket','autodiscover','autoconfig'
+    )
+    foreach ($s in $originWordlist) { $subCandidates.Add("$s.$apex") }
+
+    # 4a. Mnemonic PassiveDNS (very fast historical A/CNAME records!)
+    try {
+        $mn = Invoke-RestMethod -Uri "https://api.mnemonic.no/pdns/v3/$apex?limit=50" -TimeoutSec $TimeoutSec -Headers @{ "User-Agent" = "PowerShell-HostInspect/5.0" }
+        $mnCount = 0
+        foreach ($row in $mn.data) {
+            if ($row.rrtype -eq "a" -and $row.answer) {
+                Add-IpCandidate -Ip $row.answer -Role "Mnemonic-PassiveDNS ($($row.query))" -ScoreBoost 15
+                $mnCount++
+            }
+            if ($row.query -and $row.query -like "*.$apex") { $subCandidates.Add($row.query.ToLower()) }
+        }
+        Write-Host "  Mnemonic PassiveDNS     : $mnCount historical A record(s)"
+    } catch { Write-Host "  Mnemonic PassiveDNS     : unavailable" -ForegroundColor DarkGray }
+
+    # 4b. Subdomain Center & AnubisDB
+    try {
+        $scSubs = Invoke-RestMethod -Uri "https://api.subdomain.center/?domain=$apex" -TimeoutSec $TimeoutSec
+        if ($scSubs) {
+            Write-Host "  SubdomainCenter         : $($scSubs.Count) subdomain(s)"
+            foreach ($cs in ($scSubs | Select-Object -First 30)) { $subCandidates.Add("$cs".ToLower()) }
+        }
+    } catch { Write-Host "  SubdomainCenter         : unavailable/timeout" -ForegroundColor DarkGray }
+
+    try {
+        $anubis = Invoke-RestMethod -Uri "https://anubisdb.com/anubis/subdomains/$apex" -TimeoutSec $TimeoutSec -Headers @{ "User-Agent" = "PowerShell-HostInspect/6.0" }
+        if ($anubis) {
+            Write-Host "  AnubisDB                : $($anubis.Count) subdomain(s)"
+            $prioAnubis = $anubis | Sort-Object { if ($_ -match '(direct|origin|mail|cpanel|api|dev|staging|app|vps|panel|admin|server|ftp)') { 0 } else { 1 } }
+            foreach ($asub in ($prioAnubis | Select-Object -First 30)) { $subCandidates.Add("$asub".ToLower()) }
+        }
+    } catch { Write-Host "  AnubisDB                : unavailable/timeout" -ForegroundColor DarkGray }
+
+    # 4c. HackerTarget HostSearch
+    try {
+        $hs = Invoke-RestMethod -Uri "https://api.hackertarget.com/hostsearch/?q=$apex" -TimeoutSec $TimeoutSec
+        if ($hs -and $hs -notmatch 'error|API count exceeded') {
+            $lines = @($hs -split "`r?`n" | Where-Object { $_ -match ',' })
+            Write-Host "  HackerTarget HostSearch : $($lines.Count) record(s)"
+            foreach ($line in $lines) {
+                $parts = $line -split ',', 2
+                $sub = $parts[0].Trim().ToLower(); $sip = $parts[1].Trim()
+                Add-IpCandidate -Ip $sip -Role "Subdomain ($sub)" -ScoreBoost 15
+                $subCandidates.Add($sub)
+            }
+        }
+    } catch { Write-Host "  HackerTarget HostSearch : unavailable" -ForegroundColor DarkGray }
+
+    # 4d. CertSpotter + crt.sh CT Logs + Non-Cloudflare Origin Cert Issuer Detection
+    try {
+        $csCt = Invoke-RestMethod -Uri "https://api.certspotter.com/v1/issuances?domain=$apex&include_subdomains=true&expand=dns_names&expand=issuer" -TimeoutSec $TimeoutSec
+        $csSubs = @(); $csIssuers = @()
+        foreach ($item in $csCt) {
+            if ($item.dns_names) { $csSubs += $item.dns_names }
+            if ($item.issuer.name -and $item.issuer.name -notmatch 'Cloudflare|DigiCert|Google Trust|GlobalSign' -and $item.issuer.name -match 'Let''s Encrypt|ZeroSSL|cPanel|Sectigo|Comodo|GoGetSSL') {
+                $csIssuers += $item.issuer.name
+            }
+        }
+        $csSubs = @($csSubs | ForEach-Object { $_.Trim().ToLower() -replace '^\*\.', '' } | Where-Object { $_ -like "*.$apex" } | Select-Object -Unique)
+        Write-Host "  CertSpotter CT          : $($csSubs.Count) subdomain(s) ($($csCt.Count) issuances)"
+        if ($csIssuers) { Write-Host "    -> Origin-style Issuers (CertSpotter): $(($csIssuers | Select-Object -Unique | Select-Object -First 3) -join ' | ')" -ForegroundColor Yellow }
+        foreach ($s in ($csSubs | Select-Object -First 25)) { $subCandidates.Add($s) }
+    } catch { Write-Host "  CertSpotter CT          : unavailable/rate-limited" -ForegroundColor DarkGray }
+
+    try {
+        $crt = Invoke-RestMethod -Uri "https://crt.sh/?q=%.$apex&output=json" -TimeoutSec ($TimeoutSec + 3)
+        $crtSubs = @(); $originCertIssuers = @()
+        foreach ($c in $crt) {
+            if ($c.name_value) { $crtSubs += ($c.name_value -split "`n") }
+            if ($c.issuer_name -and $c.issuer_name -notmatch 'Cloudflare|DigiCert|Google Trust|GlobalSign' -and $c.issuer_name -match 'Let''s Encrypt|ZeroSSL|cPanel|Sectigo|Comodo|GoGetSSL') {
+                $originCertIssuers += $c.issuer_name
+            }
+        }
+        $crtSubs = @($crtSubs | ForEach-Object { $_.Trim().ToLower() -replace '^\*\.', '' } | Where-Object { $_ -like "*.$apex" } | Select-Object -Unique)
+        Write-Host "  crt.sh CT Subdomains    : $($crtSubs.Count) unique (certs seen: $($crt.Count))"
+        if ($originCertIssuers) {
+            Write-Host "    -> Origin-style Cert Issuers seen in CT (Let's Encrypt/cPanel/ZeroSSL): $(($originCertIssuers | Select-Object -Unique | Select-Object -First 3) -join ' | ')" -ForegroundColor Yellow
+        }
+        $prioSubs = $crtSubs | Sort-Object { if ($_ -match '(direct|origin|mail|cpanel|api|dev|staging|app|vps|panel|admin|server)') { 0 } else { 1 } }
+        foreach ($cs in ($prioSubs | Select-Object -First 25)) { $subCandidates.Add($cs) }
+    } catch { Write-Host "  crt.sh CT Subdomains    : unavailable/timeout" -ForegroundColor DarkGray }
+
+    # 4e. URLScan.io historical scans
+    try {
+        $us = Invoke-RestMethod -Uri "https://urlscan.io/api/v1/search/?q=domain:$apex&size=35" -TimeoutSec $TimeoutSec -Headers @{ "User-Agent" = "PowerShell-HostInspect/5.0" }
+        $usCount = 0
+        foreach ($r in $us.results) {
+            if ($r.page.ip -and $r.page.domain -and ($r.page.domain -like "*$apex")) {
+                Add-IpCandidate -Ip $r.page.ip -Role "URLScan ($($r.page.domain) | $($r.page.asnname))" -ScoreBoost 12
+                $usCount++
+            }
+        }
+        Write-Host "  URLScan.io Target Scans : $usCount matching scan(s)"
+    } catch { Write-Host "  URLScan.io Target Scans : unavailable" -ForegroundColor DarkGray }
+
+    # 4f. ThreatMiner & Optional VirusTotal
+    try {
+        $tm = Invoke-RestMethod -Uri "https://api.threatminer.org/v2/domain.php?q=$apex&rt=2" -TimeoutSec $TimeoutSec
+        $tmCount = if ($tm.results) { $tm.results.Count } else { 0 }
+        Write-Host "  ThreatMiner PassiveDNS  : $tmCount record(s)"
+        foreach ($item in ($tm.results | Select-Object -First 10)) {
+            if ($item.ip) { Add-IpCandidate -Ip $item.ip -Role "ThreatMiner-History" -ScoreBoost 12 }
+        }
+    } catch { Write-Host "  ThreatMiner PassiveDNS  : unavailable" -ForegroundColor DarkGray }
+
+    if ($VirusTotalApiKey) {
+        try {
+            $vt = Invoke-RestMethod -Uri "https://www.virustotal.com/api/v3/domains/$apex/resolutions?limit=25" -Headers @{ "x-apikey" = $VirusTotalApiKey } -TimeoutSec $TimeoutSec
+            Write-Host "  VirusTotal PassiveDNS   : $($vt.data.Count) record(s)"
+            foreach ($item in $vt.data) { Add-IpCandidate -Ip $item.attributes.ip_address -Role "VirusTotal-History" -ScoreBoost 15 }
+        } catch {}
+    }
+
+    if ($SecurityTrailsApiKey) {
+        $stHdr = @{ "APIKEY" = $SecurityTrailsApiKey; "Accept" = "application/json" }
+        try {
+            $stA = Invoke-RestMethod -Uri "https://api.securitytrails.com/v1/history/$apex/dns/a" -Headers $stHdr -TimeoutSec $TimeoutSec
+            $stCount = 0
+            foreach ($rec in $stA.records) {
+                $orgs = ($rec.organizations) -join ', '
+                foreach ($v in $rec.values) {
+                    if ($v.ip) { Add-IpCandidate -Ip $v.ip -Role "SecurityTrails-A ($($rec.first_seen)..$($rec.last_seen) | $orgs)" -ScoreBoost 25; $stCount++ }
+                }
+            }
+            Write-Host "  SecurityTrails A Hist   : $stCount historical A value(s)" -ForegroundColor Green
+        } catch { Write-Host "  SecurityTrails A Hist   : error ($($_.Exception.Message))" -ForegroundColor DarkGray }
+        try {
+            $stSubs = Invoke-RestMethod -Uri "https://api.securitytrails.com/v1/domain/$apex/subdomains" -Headers $stHdr -TimeoutSec $TimeoutSec
+            if ($stSubs.subdomains) {
+                Write-Host "  SecurityTrails Subdoms  : $($stSubs.subdomains.Count) subdomain(s)" -ForegroundColor Green
+                $prioSt = $stSubs.subdomains | Sort-Object { if ($_ -match '(direct|origin|mail|cpanel|api|dev|staging|app|vps|panel|admin|server|ftp)') { 0 } else { 1 } }
+                foreach ($ss in ($prioSt | Select-Object -First 30)) { $subCandidates.Add("$ss.$apex".ToLower()) }
+            }
+        } catch {}
+        foreach ($htype in @("mx", "ns", "txt")) {
+            try {
+                $stH = Invoke-RestMethod -Uri "https://api.securitytrails.com/v1/history/$apex/dns/$htype" -Headers $stHdr -TimeoutSec $TimeoutSec
+                foreach ($rec in ($stH.records | Select-Object -First 10)) {
+                    foreach ($v in $rec.values) {
+                        if ($htype -eq "mx" -and $v.host) {
+                            try { $mIps = Resolve-DnsName -Name $v.host -Type A -ErrorAction Stop | Where-Object { $_.IPAddress }; foreach ($mi in $mIps) { Add-IpCandidate -Ip $mi.IPAddress -Role "ST-Hist-MX ($($v.host))" -ScoreBoost 15 } } catch {}
+                        } elseif ($htype -eq "ns" -and $v.nameserver) {
+                            $backendClues.Add("SecurityTrails Historical NS ($($rec.first_seen)..$($rec.last_seen)): $($v.nameserver)")
+                        } elseif ($htype -eq "txt" -and $v.value) {
+                            foreach ($m in [regex]::Matches($v.value, 'ip4:(\d+\.\d+\.\d+\.\d+)')) { Add-IpCandidate -Ip $m.Groups[1].Value -Role "ST-Hist-SPF" -ScoreBoost 22 }
+                        }
+                    }
+                }
+            } catch {}
+        }
+        try {
+            $stAssoc = Invoke-RestMethod -Uri "https://api.securitytrails.com/v1/domain/$apex/associated" -Headers $stHdr -TimeoutSec $TimeoutSec
+            if ($stAssoc.records) {
+                Write-Host "  SecurityTrails Assoc    : $($stAssoc.records.Count) associated domain(s)" -ForegroundColor Green
+                $backendClues.Add("SecurityTrails Associated Domains: $((($stAssoc.records | Select-Object -First 8).hostname) -join ', ')")
+            }
+        } catch {}
+    }
+
+    if ($ShodanApiKey) {
+        try {
+            $qParts = @("ssl.cert.subject.cn:`"$apex`"")
+            if ($faviconHash) { $qParts += "http.favicon.hash:$faviconHash" }
+            $shQuery = [System.Uri]::EscapeDataString(($qParts -join " OR "))
+            $shRes = Invoke-RestMethod -Uri "https://api.shodan.io/shodan/host/search?key=$ShodanApiKey&query=$shQuery" -TimeoutSec $TimeoutSec
+            Write-Host "  Shodan Search           : $($shRes.matches.Count) host(s) matched Cert/Favicon" -ForegroundColor Green
+            foreach ($m in ($shRes.matches | Select-Object -First 10)) {
+                if ($m.ip_str) { Add-IpCandidate -Ip $m.ip_str -Role "Shodan-Cert/Favicon ($($m.org))" -ScoreBoost 25 }
+            }
+        } catch { Write-Host "  Shodan Search           : error ($($_.Exception.Message))" -ForegroundColor DarkGray }
+    }
+
+    if ($CensysApiId -and $CensysApiSecret) {
+        try {
+            $pair = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("${CensysApiId}:${CensysApiSecret}"))
+            $cQuery = [System.Uri]::EscapeDataString("services.tls.certificates.leaf_data.names:$apex")
+            $cen = Invoke-RestMethod -Uri "https://search.censys.io/api/v2/hosts/search?q=$cQuery&per_page=15" -Headers @{ "Authorization" = "Basic $pair" } -TimeoutSec $TimeoutSec
+            Write-Host "  Censys Search           : $($cen.result.hits.Count) host(s) matched Cert" -ForegroundColor Green
+            foreach ($hit in $cen.result.hits) { if ($hit.ip) { Add-IpCandidate -Ip $hit.ip -Role "Censys-Cert ($($hit.autonomous_system.name))" -ScoreBoost 25 } }
+        } catch { Write-Host "  Censys Search           : error ($($_.Exception.Message))" -ForegroundColor DarkGray }
+    }
+
+    if ($FofaEmail -and $FofaKey) {
+        try {
+            $fQuery = if ($faviconHash) { "cert=`"$apex`" || icon_hash=`"$faviconHash`"" } else { "cert=`"$apex`"" }
+            $fq64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($fQuery))
+            $fofa = Invoke-RestMethod -Uri "https://fofa.info/api/v1/search/all?email=$FofaEmail&key=$FofaKey&qbase64=$fq64&size=15&fields=ip,port,host" -TimeoutSec $TimeoutSec
+            Write-Host "  FOFA Search             : $($fofa.results.Count) match(es)" -ForegroundColor Green
+            foreach ($row in $fofa.results) { if ($row[0]) { Add-IpCandidate -Ip $row[0] -Role "FOFA-Cert/Icon" -ScoreBoost 25 } }
+        } catch { Write-Host "  FOFA Search             : error ($($_.Exception.Message))" -ForegroundColor DarkGray }
+    }
+
+    if ($FullHuntKey) {
+        try {
+            $fh = Invoke-RestMethod -Uri "https://fullhunt.io/api/v1/domain/$apex/details" -Headers @{ "X-API-KEY" = $FullHuntKey } -TimeoutSec $TimeoutSec
+            Write-Host "  FullHunt                : $($fh.hosts.Count) host(s)" -ForegroundColor Green
+            foreach ($h in ($fh.hosts | Select-Object -First 20)) {
+                if ($h.ip_address) { Add-IpCandidate -Ip $h.ip_address -Role "FullHunt ($($h.host))" -ScoreBoost 20 }
+            }
+        } catch {}
+    }
+
+    if ($CriminalIpKey) {
+        try {
+            $cip = Invoke-RestMethod -Uri "https://api.criminalip.io/v1/domain/lite/scan?query=$apex" -Headers @{ "x-api-key" = $CriminalIpKey } -TimeoutSec $TimeoutSec
+            if ($cip.data.connected_ip_info) {
+                foreach ($ci in $cip.data.connected_ip_info) { if ($ci.ip) { Add-IpCandidate -Ip $ci.ip -Role "CriminalIP" -ScoreBoost 18 } }
+            }
+        } catch {}
+    }
+
+    if ($NetlasKey) {
+        try {
+            $nl = Invoke-RestMethod -Uri "https://app.netlas.io/api/domains/?q=domain:*.$apex" -Headers @{ "X-API-Key" = $NetlasKey } -TimeoutSec $TimeoutSec
+            foreach ($item in ($nl.items | Select-Object -First 20)) {
+                foreach ($nip in $item.data.a) { Add-IpCandidate -Ip $nip -Role "Netlas ($($item.data.domain))" -ScoreBoost 18 }
+            }
+        } catch {}
+    }
+
+    # Resolve collected subdomains
+    foreach ($sub in ($subCandidates | Select-Object -Unique | Select-Object -First 75)) {
+        try {
+            $sDns = Resolve-DnsName -Name $sub -Type A -ErrorAction Stop | Where-Object { $_.Type -eq "A" -and $_.IPAddress }
+            foreach ($sd in $sDns) { Add-IpCandidate -Ip $sd.IPAddress -Role "Subdomain ($sub)" -ScoreBoost 15 }
+        } catch {}
+    }
+
+    # --- 5. Deep Hosting / VPS / Direct TLS SNI / Origin Confidence Scoring ---
+    $groupedIps = $discoveredIps | Group-Object Ip | ForEach-Object {
+        $sumBoost = ($_.Group | Measure-Object -Property ScoreBoost -Sum).Sum
+        [PSCustomObject]@{ Ip = $_.Name; BaseScore = [Math]::Min(50, $sumBoost); Roles = (($_.Group.Role | Select-Object -Unique) -join "; ") }
+    } | Sort-Object BaseScore -Descending
+
+    $inspectSet = @($groupedIps | Select-Object -First 8)
+    Write-Host "`n[5/7] Deep Hosting/VPS Inspection & Direct Origin Verification on $($inspectSet.Count) of $($groupedIps.Count) unique IP(s)..." -ForegroundColor Cyan
+
+    $ipReports = foreach ($item in $inspectSet) {
+        $ipAddr = $item.Ip
+        $intel = Get-IpIntelligence -Ip $ipAddr -RoleLabel $item.Roles
+        $score = if ($intel.IsCDN) { 0 } else { $item.BaseScore }
+
+        # Direct TLS SNI verification (checks if this IP serves a cert for $domain!)
+        $tlsMatch = "None"
+        if (-not $intel.IsCDN -and ($intel.OpenPortsArray -contains 443 -or $intel.OpenPortsArray -contains 8443)) {
+            $tlsPort = if ($intel.OpenPortsArray -contains 443) { 443 } else { 8443 }
+            $directTls = Get-TlsInfo -Ip $ipAddr -Port $tlsPort -SniHost $domain
+            if ($directTls -and $directTls.SANs) {
+                $matchedSan = $directTls.SANs | Where-Object { $_ -eq $domain -or $_ -eq "*.$apex" -or $_ -eq $apex }
+                if ($matchedSan) {
+                    $tlsMatch = "CERT SAN MATCH ($($matchedSan -join ', ')) [Issuer: $($directTls.Issuer)]"
+                    $score += 35
+                } else {
+                    $tlsMatch = "Other Cert SANs: $(($directTls.SANs | Select-Object -First 3) -join ', ')"
+                }
+            }
+        }
+
+        # Direct HTTP/HTTPS Host-Header verification
+        $vhostMatch = "N/A"
+        if ($domainBaseline) {
+            try {
+                [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+                $req = [System.Net.HttpWebRequest]::Create("$($domainBaseline.Scheme)://${ipAddr}:$($domainBaseline.Port)/")
+                $req.Host = $domain; $req.Timeout = 3000; $req.AllowAutoRedirect = $false
+                $res = $req.GetResponse()
+                $sr = New-Object System.IO.StreamReader($res.GetResponseStream()); $body = $sr.ReadToEnd(); $sr.Close()
+                $sc = [int]$res.StatusCode; $res.Close()
+                $rTitle = if ($body -match '(?is)<title[^>]*>(.*?)</title>') { ($Matches[1] -replace '\s+', ' ').Trim() } else { "(none)" }
+                if ($sc -eq $domainBaseline.Status -and ($rTitle -eq $domainBaseline.Title -or [Math]::Abs($body.Length - $domainBaseline.Length) -lt 250)) {
+                    if ($intel.IsCDN) {
+                        $vhostMatch = "Live CDN Edge ($sc, $($body.Length)B)"
+                    } else {
+                        $vhostMatch = "CONFIRMED ORIGIN MATCH ($sc, $($body.Length)B)"
+                        $score += 40
+                    }
+                } else {
+                    $vhostMatch = "Responds ($sc, $($body.Length)B, Title=$rTitle)"
+                    if (-not $intel.IsCDN) { $score += 10 }
+                }
+            } catch [System.Net.WebException] {
+                $vhostMatch = if ($_.Exception.Response) { "HTTP $([int]$_.Exception.Response.StatusCode)" } else { "Closed/Timeout" }
+            } catch { $vhostMatch = "Closed/Timeout" } finally { [Net.ServicePointManager]::ServerCertificateValidationCallback = $null }
+        }
+
+        $score = [Math]::Min(100, $score)
+        $verdict = if ($intel.IsCDN) { "CDN/Proxy Edge" } elseif ($score -ge 65) { "HIGH ($score% - Likely Real Origin VPS/Host)" } elseif ($score -ge 35) { "MEDIUM ($score% - Possible Related Backend)" } else { "LOW ($score% - Unconfirmed Candidate)" }
+
+        $intel | Add-Member -NotePropertyName "DirectTLSSNI" -NotePropertyValue $tlsMatch -PassThru |
+                 Add-Member -NotePropertyName "OriginVHostCheck" -NotePropertyValue $vhostMatch -PassThru |
+                 Add-Member -NotePropertyName "OriginConfidence" -NotePropertyValue $verdict -PassThru |
+                 Add-Member -NotePropertyName "ConfidenceNum" -NotePropertyValue $score -PassThru
+    }
+
+    # --- 6. Co-Hosted Domains on Non-CDN Backend IPs ---
+    Write-Host "`n[6/7] Checking Co-Hosted Domains on Non-CDN Backend / VPS IPs..." -ForegroundColor Cyan
+    $nonCdnIps = @($ipReports | Where-Object { -not $_.IsCDN } | Sort-Object ConfidenceNum -Descending | Select-Object -First 3)
+    if ($nonCdnIps.Count -eq 0) {
+        Write-Host "  No non-CDN backend IPs were exposed in public DNS, CT, passive DNS, or app metadata." -ForegroundColor Yellow
+        if ($cloudflareDetected) {
+            Write-Host "  Why: The domain appears properly hardened behind Cloudflare (fresh origin IP or external mail, no leaking subdomains, and origin not publicly indexed). Use the Favicon Hash printed in [3/7] on Shodan/Censys/FOFA to check for matching origin web servers." -ForegroundColor DarkYellow
+        }
+    } else {
+        foreach ($ni in $nonCdnIps) {
+            try {
+                $htRev = Invoke-RestMethod -Uri "https://api.hackertarget.com/reverseiplookup/?q=$($ni.IP)" -TimeoutSec $TimeoutSec
+                if ($htRev -and $htRev -notmatch 'error|API count exceeded|No DNS A records found') {
+                    $co = @($htRev -split "`r?`n" | Where-Object { $_ })
+                    Write-Host "  Co-hosted on $($ni.IP) ($($co.Count)): $(($co | Select-Object -First 15) -join ', ')"
+                } else { Write-Host "  Co-hosted on $($ni.IP): $htRev" -ForegroundColor DarkGray }
+            } catch {}
+        }
+    }
+
+    # --- 7. Complete Ranked Hosting & Backend Summary ---
+    Write-Host "`n[7/7] ==================== HOSTING / VPS / ORIGIN SUMMARY FOR $domain ====================" -ForegroundColor Cyan
+    if ($lbStorageResult) {
+        if ($lbStorageResult.LoadBalancers) { Write-Host "  Load Balancer / Proxy : $($lbStorageResult.LoadBalancers -join ' | ')" -ForegroundColor Cyan }
+        if ($lbStorageResult.Storage)       { Write-Host "  Storage Backends      : $($lbStorageResult.Storage -join ' | ')" -ForegroundColor Cyan }
+    }
+    if ($backendClues.Count -gt 0) {
+        Write-Host "`n[Hosting / Platform Clues Visible Through DNS/Headers]:" -ForegroundColor Yellow
+        foreach ($bc in ($backendClues | Select-Object -Unique)) { Write-Host "  * $bc" -ForegroundColor Yellow }
+    }
+    $extList = @($connectedExternalHosts | Select-Object -Unique | Select-Object -First 8)
+    if ($extList.Count -gt 0) {
+        Write-Host "`n[Connected External Hosts / Storage / CDN / APIs Referenced on Page]:" -ForegroundColor Cyan
+        foreach ($eh in $extList) {
+            try {
+                $eDns = Resolve-DnsName -Name $eh -Type A -ErrorAction Stop | Where-Object { $_.Type -eq "A" -and $_.IPAddress } | Select-Object -First 1
+                if ($eDns) {
+                    $eInfo = Invoke-RestMethod -Uri "https://ipwho.is/$($eDns.IPAddress)" -TimeoutSec 3
+                    Write-Host "  * $eh -> $($eDns.IPAddress) [$($eInfo.connection.isp) / $($eInfo.connection.org)]"
+                }
+            } catch {}
+        }
+    }
+    foreach ($rep in ($ipReports | Sort-Object ConfidenceNum -Descending)) {
+        Write-Host "`n--- IP: $($rep.IP) | Origin Verdict: $($rep.OriginConfidence) ---" -ForegroundColor Green
+        Write-Host "  Discovered Via   : $($rep.Role)"
+        Write-Host "  Hosting / Type   : $($rep.Classification)" -ForegroundColor Yellow
+        Write-Host "  Server Tier Est. : $($rep.ServerTier)" -ForegroundColor Yellow
+        Write-Host "  ASN              : $($rep.ASN)"
+        Write-Host "  ISP / Org        : $($rep.ISP) / $($rep.Organization)"
+        Write-Host "  ISP Backbone/Up  : $($rep.ISPBackbone)" -ForegroundColor Cyan
+        Write-Host "  PeeringDB        : $($rep.PeeringDB)"
+        Write-Host "  RDAP Netblock    : $($rep.RDAPNetblock) (RIR Country: $($rep.RIRCountry))"
+        Write-Host "  Location / TZ    : $($rep.Location) ($($rep.Timezone))"
+        Write-Host "  Flags            : Datacenter/VPS=$($rep.DatacenterFlag) | Proxy=$($rep.ProxyFlag) | Mobile=$($rep.MobileFlag)"
+        Write-Host "  PTR / Hostnames  : $($rep.PTR_Hostnames)"
+        Write-Host "  Open Ports (Now) : $($rep.OpenPortsNow)"
+        if ($rep.SSHBanner)      { Write-Host "  SSH Banner       : $($rep.SSHBanner)" -ForegroundColor Cyan }
+        if ($rep.FTPBanner)      { Write-Host "  FTP Banner       : $($rep.FTPBanner)" -ForegroundColor Cyan }
+        Write-Host "  Shodan Ports/CPE : $($rep.ShodanPorts) $(if ($rep.ShodanCPEs) { "| $($rep.ShodanCPEs)" }) $(if ($rep.ShodanVulnsCnt -gt 0) { "| CVEs: $($rep.ShodanVulnsCnt)" })"
+        if ($rep.ShodanTags)     { Write-Host "  Shodan Tags      : $($rep.ShodanTags)" }
+        if ($rep.StackHints)     { Write-Host "  Server/Panel Hint: $($rep.StackHints)" -ForegroundColor Magenta }
+        Write-Host "  Direct TLS SNI   : $($rep.DirectTLSSNI)"
+        Write-Host "  Origin VHost Test: $($rep.OriginVHostCheck)"
+    }
+    if ($groupedIps.Count -gt 8) {
+        Write-Host "`nOther candidate IPs (not deeply probed): $(($groupedIps | Select-Object -Skip 8 | ForEach-Object { $_.Ip }) -join ', ')" -ForegroundColor DarkGray
+    }
+    if ($cloudflareDetected) {
+        Write-Host "`n[Manual OSINT / Historical DNS Links (for browser-gated / account databases)]:" -ForegroundColor Cyan
+        Write-Host "  SecurityTrails A History : https://securitytrails.com/domain/$apex/history/a"
+        Write-Host "  ViewDNS IP History       : https://viewdns.info/iphistory/?domain=$apex"
+        Write-Host "  Censys Cert/Host Search  : https://search.censys.io/search?resource=hosts&q=$apex"
+        if ($faviconHash) {
+            Write-Host "  Shodan Favicon Search    : https://www.shodan.io/search?query=http.favicon.hash%3A$faviconHash"
+        }
+        Write-Host "  Shodan SSL Cert Search   : https://www.shodan.io/search?query=ssl.cert.subject.cn%3A$apex"
+    }
+    Write-Host "`n================================================================================================" -ForegroundColor Cyan
+    if ($ExportJsonPath) {
+        $reportExport["DiscoveredIPs"] = $ipReports
+        $reportExport | ConvertTo-Json -Depth 5 | Set-Content -Path $ExportJsonPath -Encoding UTF8
+        Write-Host "Saved JSON report to $ExportJsonPath" -ForegroundColor Green
+    }
+    return
+}
+
+# ==============================================================================
+# MODE B: IP / IP:PORT / IP-URL -> HOSTING/VPS & ALL LINKED DOMAINS BACKTEST
+# ==============================================================================
+$ip = $ipCheck.IPAddressToString
+$primaryPort = if ($explicitPort) { $explicitPort } else { 80 }
+
+Write-Host "`n==================== IP DEEP INSPECTION ====================" -ForegroundColor Cyan
+Write-Host "Input : $Target"
+Write-Host "IP    : $ip"
+if ($explicitPort) { Write-Host "Port  : $explicitPort" }
+Write-Host "============================================================`n" -ForegroundColor Cyan
+
+Write-Host "[1/6] Hosting / VPS / ASN / Open-Port / Banner Intelligence..." -ForegroundColor Cyan
+$ipIntel = Get-IpIntelligence -Ip $ip -RoleLabel "Target IP"
+Write-Host "  Hosting / Type   : $($ipIntel.Classification)" -ForegroundColor Yellow
+Write-Host "  Server Tier Est. : $($ipIntel.ServerTier)" -ForegroundColor Yellow
+Write-Host "  ASN              : $($ipIntel.ASN)"
+Write-Host "  ISP / Org        : $($ipIntel.ISP) / $($ipIntel.Organization)"
+Write-Host "  ISP Backbone/Up  : $($ipIntel.ISPBackbone)" -ForegroundColor Cyan
+Write-Host "  PeeringDB        : $($ipIntel.PeeringDB)"
+Write-Host "  RDAP Netblock    : $($ipIntel.RDAPNetblock) (RIR Country: $($ipIntel.RIRCountry))"
+Write-Host "  Location / TZ    : $($ipIntel.Location) ($($ipIntel.Timezone))"
+Write-Host "  Flags            : Datacenter/VPS=$($ipIntel.DatacenterFlag) | Proxy=$($ipIntel.ProxyFlag) | Mobile=$($ipIntel.MobileFlag)"
+Write-Host "  PTR / Hostnames  : $($ipIntel.PTR_Hostnames)"
+Write-Host "  Open Ports (Now) : $($ipIntel.OpenPortsNow)"
+if ($ipIntel.SSHBanner)   { Write-Host "  SSH Banner       : $($ipIntel.SSHBanner)" -ForegroundColor Cyan }
+if ($ipIntel.FTPBanner)   { Write-Host "  FTP Banner       : $($ipIntel.FTPBanner)" -ForegroundColor Cyan }
+Write-Host "  Shodan Ports/CPE : $($ipIntel.ShodanPorts) $(if ($ipIntel.ShodanCPEs) { "| $($ipIntel.ShodanCPEs)" }) $(if ($ipIntel.ShodanVulnsCnt -gt 0) { "| CVEs: $($ipIntel.ShodanVulnsCnt)" })"
+if ($ipIntel.StackHints)  { Write-Host "  Server/Panel Hint: $($ipIntel.StackHints)" -ForegroundColor Magenta }
+
+$candidates = New-Object System.Collections.Generic.List[object]
+function Add-Candidate {
+    param([string]$Domain, [string]$Source)
+    if ([string]::IsNullOrWhiteSpace($Domain)) { return }
+    $clean = $Domain.Trim().TrimEnd('.').ToLower() -replace '^https?://', '' -replace '/.*$', '' -replace ':\d+$', '' -replace '^\*\.', ''
+    $tmpIp = $null
+    if ([System.Net.IPAddress]::TryParse($clean, [ref]$tmpIp)) { return }
+    if ($clean -match '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$' -and $clean -notmatch '\.(png|jpg|jpeg|gif|svg|css|js|ico|woff2?|ttf|map)$') {
+        $candidates.Add([PSCustomObject]@{ Domain = $clean; Source = $Source })
+    }
+}
+foreach ($h in ($ipIntel.PTR_Hostnames -split ',\s*' | Where-Object { $_ })) { Add-Candidate -Domain $h -Source "PTR/Shodan/IPInfo" }
+
+Write-Host "`n[2/6] Querying Passive DNS & Certificate Transparency sources..." -ForegroundColor Cyan
+try {
+    $mn = Invoke-RestMethod -Uri "https://api.mnemonic.no/pdns/v3/$ip?limit=50" -TimeoutSec $TimeoutSec -Headers @{ "User-Agent" = "PowerShell-HostInspect/5.0" }
+    $mnList = @($mn.data | Where-Object { $_.query } | Select-Object -ExpandProperty query -Unique)
+    Write-Host "  Mnemonic PDNS  : $($mnList.Count) domain(s)"
+    foreach ($d in $mnList) { Add-Candidate -Domain $d -Source "Mnemonic-PDNS" }
+} catch { Write-Host "  Mnemonic PDNS  : unavailable" -ForegroundColor DarkGray }
+
+try {
+    $us = Invoke-RestMethod -Uri "https://urlscan.io/api/v1/search/?q=ip:$ip&size=100" -TimeoutSec $TimeoutSec -Headers @{ "User-Agent" = "PowerShell-HostInspect/5.0" }
+    $usList = @()
+    foreach ($res in $us.results) { if ($res.page.domain) { $usList += $res.page.domain }; if ($res.task.domain) { $usList += $res.task.domain } }
+    $usUnique = @($usList | Select-Object -Unique)
+    Write-Host "  URLScan.io     : $($usUnique.Count) domain(s)"
+    foreach ($d in $usUnique) { Add-Candidate -Domain $d -Source "URLScan.io" }
+} catch { Write-Host "  URLScan.io     : unavailable" -ForegroundColor DarkGray }
+
+try {
+    $ht = Invoke-RestMethod -Uri "https://api.hackertarget.com/reverseiplookup/?q=$ip" -TimeoutSec $TimeoutSec
+    if ($ht -and $ht -notmatch 'error|API count exceeded|No DNS A records found') {
+        $htLines = @($ht -split "`r?`n" | Where-Object { $_ })
+        Write-Host "  HackerTarget   : $($htLines.Count) domain(s)"
+        foreach ($d in $htLines) { Add-Candidate -Domain $d -Source "HackerTarget" }
+    } else { Write-Host "  HackerTarget   : $ht" -ForegroundColor DarkGray }
+} catch { Write-Host "  HackerTarget   : unavailable" -ForegroundColor DarkGray }
+
+try {
+    $tm = Invoke-RestMethod -Uri "https://api.threatminer.org/v2/host.php?q=$ip&rt=2" -TimeoutSec $TimeoutSec
+    $tmCount = if ($tm.results) { $tm.results.Count } else { 0 }
+    Write-Host "  ThreatMiner    : $tmCount domain(s)"
+    foreach ($item in $tm.results) {
+        if ($item.domain) { Add-Candidate -Domain $item.domain -Source "ThreatMiner" }
+        elseif ($item -is [string]) { Add-Candidate -Domain $item -Source "ThreatMiner" }
+    }
+} catch { Write-Host "  ThreatMiner    : unavailable" -ForegroundColor DarkGray }
+
+try {
+    $crt = Invoke-RestMethod -Uri "https://crt.sh/?q=$ip&output=json" -TimeoutSec ($TimeoutSec + 3)
+    $crtNames = @()
+    foreach ($c in $crt) { if ($c.common_name) { $crtNames += $c.common_name }; if ($c.name_value) { $crtNames += ($c.name_value -split "`n") } }
+    $crtUnique = @($crtNames | Select-Object -Unique)
+    Write-Host "  crt.sh         : $($crtUnique.Count) name(s)"
+    foreach ($n in $crtUnique) { Add-Candidate -Domain $n -Source "crt.sh" }
+} catch { Write-Host "  crt.sh         : unavailable/timeout" -ForegroundColor DarkGray }
+
+if ($VirusTotalApiKey) {
+    try {
+        $vt = Invoke-RestMethod -Uri "https://www.virustotal.com/api/v3/ip_addresses/$ip/resolutions?limit=40" -Headers @{ "x-apikey" = $VirusTotalApiKey } -TimeoutSec $TimeoutSec
+        Write-Host "  VirusTotal     : $($vt.data.Count) resolution(s)"
+        foreach ($item in $vt.data) { Add-Candidate -Domain $item.attributes.host_name -Source "VirusTotal" }
+    } catch {}
+}
+
+if ($SecurityTrailsApiKey) {
+    try {
+        $stNear = Invoke-RestMethod -Uri "https://api.securitytrails.com/v1/ips/nearby/$ip" -Headers @{ "APIKEY" = $SecurityTrailsApiKey } -TimeoutSec $TimeoutSec
+        $stHostCount = 0
+        foreach ($blk in $stNear.blocks) {
+            foreach ($s in $blk.sites) {
+                if ($blk.ip -eq $ip) { Add-Candidate -Domain $s -Source "SecurityTrails-IP"; $stHostCount++ }
+            }
+        }
+        Write-Host "  SecurityTrails : $stHostCount site(s) on IP" -ForegroundColor Green
+    } catch {}
+}
+
+if ($ShodanApiKey) {
+    try {
+        $shHost = Invoke-RestMethod -Uri "https://api.shodan.io/shodan/host/$ip?key=$ShodanApiKey" -TimeoutSec $TimeoutSec
+        foreach ($h in $shHost.hostnames) { Add-Candidate -Domain $h -Source "Shodan-Host" }
+        foreach ($d in $shHost.domains)   { Add-Candidate -Domain $d -Source "Shodan-Domain" }
+        Write-Host "  Shodan Host    : $($shHost.hostnames.Count) hostname(s), $($shHost.domains.Count) domain(s)" -ForegroundColor Green
+    } catch {}
+}
+
+Write-Host "`n[3/6] Inspecting Web/TLS/HTTP/JS Artifacts on Open Web Ports..." -ForegroundColor Cyan
+$webPorts = @($ipIntel.OpenPortsArray | Where-Object { $_ -in @($primaryPort, 80, 443, 2082, 2083, 2086, 2087, 3000, 5000, 8000, 8080, 8443, 9000) })
+if ($explicitPort -and ($webPorts -notcontains $explicitPort)) {
+    if (Test-TcpPortsParallel -Ip $ip -Ports @($explicitPort) -TimeoutMs 1200) { $webPorts += $explicitPort }
+}
+
+function Extract-ArtifactsFromText {
+    param([string]$Text, [string]$SourceLabel)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return }
+    foreach ($m in [regex]::Matches($Text, 'https?://([a-zA-Z0-9.-]+)')) { Add-Candidate -Domain $m.Groups[1].Value -Source $SourceLabel }
+    foreach ($m in [regex]::Matches($Text, '(?i)[a-z0-9._%+-]+@([a-z0-9.-]+\.[a-z]{2,})')) { Add-Candidate -Domain $m.Groups[1].Value -Source "$SourceLabel-Email" }
+}
+
+$baselineInfo = @{}
+foreach ($p in ($webPorts | Select-Object -Unique)) {
+    $tls = Get-TlsInfo -Ip $ip -Port $p -SniHost $ip
+    $tlsActive = $null -ne $tls
+    if ($tlsActive) {
+        Write-Host "  [Port $p TLS] Protocol=$($tls.Protocol) | Subject=$($tls.Subject) | Issuer=$($tls.Issuer)"
+        if ($tls.Subject -match 'CN=([^,\s]+)') { Add-Candidate -Domain $Matches[1] -Source "TLS-CN:$p" }
+        foreach ($s in $tls.SANs) { Write-Host "    TLS SAN: $s" -ForegroundColor Green; Add-Candidate -Domain $s -Source "TLS-SAN:$p" }
+    }
+    $scheme = if ($tlsActive) { "https" } else { "http" }
+    $baseUrl = "${scheme}://${ip}:${p}"
+    try {
+        if ($tlsActive) { [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true } }
+        $resp = Invoke-WebRequest -Uri "$baseUrl/" -Method Get -TimeoutSec $TimeoutSec -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
+        $baselineInfo[$p] = @{ Scheme = $scheme; Status = [int]$resp.StatusCode; Length = $resp.Content.Length }
+        $title = if ($resp.Content -match '(?is)<title[^>]*>(.*?)</title>') { ($Matches[1] -replace '\s+', ' ').Trim() } else { "(none)" }
+        $hdrMap = @{}; foreach ($k in $resp.Headers.Keys) { $hdrMap["$k"] = "$($resp.Headers[$k])" }
+        $tech = Get-TechFingerprint -Headers $hdrMap -Html $resp.Content -Cookies "$($resp.Headers['Set-Cookie'])"
+        Write-Host "  [Port $p $($scheme.ToUpper())] Status=$($resp.StatusCode) | Len=$($resp.Content.Length)B | Title=$title"
+        if ($tech) { Write-Host "    Tech Stack: $($tech -join ' | ')" -ForegroundColor Green }
+        foreach ($h in $hdrMap.Keys) {
+            if ($h -match 'Set-Cookie' -and $hdrMap[$h] -match '(?i)domain=([^;\s]+)') { Add-Candidate -Domain $Matches[1] -Source "Cookie-Domain:$p" }
+            Extract-ArtifactsFromText -Text $hdrMap[$h] -Source "HTTP-Header($h):$p"
+        }
+        Extract-ArtifactsFromText -Text $resp.Content -Source "HTTP-Body:$p"
+    } catch {
+        $wr = $_.Exception.Response
+        if ($wr) {
+            Write-Host "  [Port $p $($scheme.ToUpper())] Status=$([int]$wr.StatusCode) | Location=$($wr.Headers['Location'])"
+            if ($wr.Headers['Location']) { Extract-ArtifactsFromText -Text $wr.Headers['Location'] -Source "HTTP-Redirect:$p" }
+        }
+    } finally { [Net.ServicePointManager]::ServerCertificateValidationCallback = $null }
+}
+
+Write-Host "`n[4/6] Backtesting discovered domains (DNS A/CNAME + Virtual-Host probe)..." -ForegroundColor Cyan
+$grouped = $candidates | Group-Object Domain
+if ($grouped.Count -eq 0) {
+    Write-Host "  No linked domain names were found in DNS, TLS, HTTP/JS, or passive DNS." -ForegroundColor Yellow
+} else {
+    $probePort = if ($webPorts -contains $primaryPort) { $primaryPort } elseif ($webPorts.Count -gt 0) { $webPorts[0] } else { $null }
+    $results = foreach ($g in ($grouped | Select-Object -First 80)) {
+        $d = $g.Name
+        $sources = ($g.Group.Source | Select-Object -Unique) -join ", "
+        $resolvedIps = @(); $cname = ""
+        try {
+            $dns = Resolve-DnsName -Name $d -ErrorAction Stop
+            $resolvedIps = @($dns | Where-Object { $_.Type -eq "A" -and $_.IPAddress } | Select-Object -ExpandProperty IPAddress)
+            $cn = $dns | Where-Object { $_.Type -eq "CNAME" -and $_.NameHost } | Select-Object -First 1
+            if ($cn) { $cname = $cn.NameHost }
+        } catch {}
+
+        $vhostProbe = "N/A"
+        if ($probePort -and $baselineInfo.ContainsKey($probePort)) {
+            $b = $baselineInfo[$probePort]
+            try {
+                if ($b.Scheme -eq "https") { [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true } }
+                $req = [System.Net.HttpWebRequest]::Create("$($b.Scheme)://${ip}:${probePort}/")
+                $req.Host = $d; $req.Timeout = 2500; $req.AllowAutoRedirect = $false
+                $res = $req.GetResponse()
+                $sr = New-Object System.IO.StreamReader($res.GetResponseStream()); $bodyLen = $sr.ReadToEnd().Length; $sr.Close()
+                $sc = [int]$res.StatusCode; $res.Close()
+                $vhostProbe = if ($sc -ne $b.Status -or [Math]::Abs($bodyLen - $b.Length) -gt 20) { "VHost-Diff ($sc, ${bodyLen}B)" } else { "Same ($sc, ${bodyLen}B)" }
+            } catch [System.Net.WebException] {
+                $vhostProbe = if ($_.Exception.Response) { "HTTP $([int]$_.Exception.Response.StatusCode)" } else { "Error" }
+            } catch { $vhostProbe = "Error" } finally { [Net.ServicePointManager]::ServerCertificateValidationCallback = $null }
+        }
+
+        [PSCustomObject]@{
+            Domain              = $d
+            CurrentlyPointsToIP = ($resolvedIps -contains $ip)
+            ResolvedIPs         = ($resolvedIps -join ", ")
+            CNAME               = $cname
+            VHostTest           = $vhostProbe
+            Sources             = $sources
+        }
+    }
+
+    Write-Host "`n[5/6] Final Backtest Results for ${ip}:" -ForegroundColor Cyan
+    $results | Sort-Object @{Expression="CurrentlyPointsToIP";Descending=$true}, Domain | Format-Table -AutoSize -Wrap
+    $activeCount = @($results | Where-Object { $_.CurrentlyPointsToIP }).Count
+    Write-Host "[6/6] Summary: $($grouped.Count) unique domain(s) discovered (backtested $($results.Count)) | $activeCount actively resolving to $ip"
+}
